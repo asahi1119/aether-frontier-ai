@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Portfolio | Aether Frontier AI &amp; MiniLLM — 独自AI研究開発プロジェクト</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --surface: #121722;
+    --surface-2: #181f2e;
+    --border: #263044;
+    --text: #e8edf5;
+    --muted: #9aa7bd;
+    --accent: #60a5fa;
+    --accent-2: #34d399;
+    --accent-3: #a78bfa;
+    --warn: #fbbf24;
+    --danger: #f87171;
+    --radius: 12px;
+    --font-sans: system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+  [data-theme="light"] {
+    --bg: #f6f8fc;
+    --surface: #ffffff;
+    --surface-2: #eef2f9;
+    --border: #d8e0ee;
+    --text: #111827;
+    --muted: #4b5563;
+    --accent: #2563eb;
+    --accent-2: #059669;
+    --accent-3: #7c3aed;
+    --warn: #d97706;
+    --danger: #dc2626;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    line-height: 1.6;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .container { max-width: 980px; margin: 0 auto; padding: 28px 20px 64px; }
+
+  /* Header / Hero */
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 24px; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 15px; }
+  .nav { display: flex; align-items: center; gap: 14px; font-size: 13px; flex-wrap: wrap; }
+  .theme-btn {
+    background: var(--surface); color: var(--text); border: 1px solid var(--border);
+    border-radius: 999px; padding: 5px 12px; font-size: 12px; cursor: pointer;
+  }
+  .hero {
+    background: linear-gradient(135deg, var(--surface) 0%, var(--surface-2) 100%);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 28px 26px;
+    margin-bottom: 20px;
+  }
+  .hero-eyebrow {
+    display: inline-block; font-size: 11.5px; font-weight: 700; letter-spacing: 0.04em;
+    color: var(--accent); background: rgba(96, 165, 250, 0.12);
+    padding: 3px 10px; border-radius: 999px; margin-bottom: 10px;
+  }
+  .hero h1 { margin: 0 0 10px; font-size: clamp(22px, 3.6vw, 32px); line-height: 1.25; }
+  .hero p { margin: 0 0 16px; color: var(--muted); font-size: 14.5px; max-width: 780px; }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; }
+  .pill {
+    font-size: 11.5px; font-family: var(--font-mono);
+    padding: 4px 10px; border-radius: 999px;
+    background: var(--bg); border: 1px solid var(--border); color: var(--text);
+  }
+
+  /* KPI Grid */
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 24px; }
+  @media (max-width: 700px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kpi {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 14px 16px;
+  }
+  .kpi-lbl { font-size: 11.5px; color: var(--muted); }
+  .kpi-num { font-size: 24px; font-weight: 800; font-family: var(--font-mono); margin: 4px 0 2px; }
+  .kpi-sub { font-size: 11.5px; color: var(--accent-2); }
+
+  /* Sections */
+  h2 { font-size: 18px; margin: 28px 0 12px; display: flex; align-items: center; gap: 8px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  @media (max-width: 720px) { .grid-2 { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 18px 20px;
+  }
+  .card h3 { margin: 0 0 6px; font-size: 15px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .tag {
+    font-size: 10.5px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+    background: var(--surface-2); color: var(--accent); border: 1px solid var(--border); white-space: nowrap;
+  }
+  .card p { margin: 0 0 10px; font-size: 13px; color: var(--muted); }
+  .metrics { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 12px; }
+  .metric {
+    font-size: 12px; font-family: var(--font-mono);
+    background: var(--surface-2); padding: 4px 9px; border-radius: 7px;
+  }
+  .metric strong { color: var(--accent-2); }
+  .chart-box { width: 100%; height: 175px; margin-top: 8px; }
+  svg { width: 100%; height: 100%; display: block; overflow: visible; }
+
+  /* Architecture Flow */
+  .arch-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 680px) { .arch-grid { grid-template-columns: 1fr; } }
+  .arch-box {
+    background: var(--surface); border: 1px solid var(--border);
+    border-top: 3px solid var(--accent); border-radius: var(--radius); padding: 14px 16px;
+  }
+  .arch-box.l2 { border-top-color: var(--accent-2); }
+  .arch-box.l3 { border-top-color: var(--accent-3); }
+  .arch-box h4 { margin: 0 0 6px; font-size: 13.5px; }
+  .arch-box p { margin: 0; font-size: 12.5px; color: var(--muted); }
+
+  /* Table */
+  .tbl-wrap { width: 100%; overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; font-size: 11.5px; }
+  td.num, th.num { text-align: right; font-family: var(--font-mono); }
+  tr.hl td { background: var(--surface-2); font-weight: 700; }
+
+  /* Honesty / Falsification */
+  .note-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 720px) { .note-list { grid-template-columns: 1fr; } }
+  .note-card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-left: 3px solid var(--warn); border-radius: var(--radius); padding: 14px 16px;
+  }
+  .note-card h4 { margin: 0 0 6px; font-size: 13px; }
+  .note-card p { margin: 0; font-size: 12.5px; color: var(--muted); }
+
+  .footer {
+    margin-top: 36px; padding-top: 18px; border-top: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
+    font-size: 12.5px; color: var(--muted);
+  }
+</style>
+</head>
+<body>
+<div class="container">
+  <header class="topbar">
+    <div class="brand">⚡ Aether Frontier AI &amp; MiniLLM</div>
+    <nav class="nav">
+      <a href="#inventions">5大研究成果</a>
+      <a href="#benchmarks">実測ベンチマーク</a>
+      <a href="#architecture">3階層記憶</a>
+      <a href="#honesty">反証と限界</a>
+      <a href="https://github.com/asahi1119/aether-frontier-ai" target="_blank" rel="noopener">GitHub</a>
+      <button class="theme-btn" onclick="toggleTheme()">🌗 テーマ切替</button>
+    </nav>
+  </header>
+
+  <section class="hero">
+    <span class="hero-eyebrow">AI RESEARCH &amp; SYSTEMS ENGINEERING PORTFOLIO</span>
+    <h1>家庭用 GPU 1 枚で「忘れず自己進化し、4Kも爆速で読む」自作 AI を創る</h1>
+    <p>
+      既存 LLM を呼び出すだけでなく、重み空間の継続学習アルゴリズム（<code>S²-AdaptiveOrthoSlot</code>）、
+      PyTorch ゼロ実装の動的マルチ解像度言語モデル（<code>PHOTON-Pulse</code> × <code>S²-Titans</code>）、
+      再学習ゼロの 4K 視覚高速化（<code>Query-Guided Spatial PHOTON v2</code>）、
+      およびローカル Web アプリまでを一貫して発明・実装・RTX 4070 実測検証したプロジェクトです。
+    </p>
+    <div class="pills">
+      <span class="pill">Python 3.12 / PyTorch CUDA</span>
+      <span class="pill">RTX 4070 (12GB VRAM)</span>
+      <span class="pill">46 / 46 Pytest PASS</span>
+      <span class="pill">arXiv LaTeX Paper Ready</span>
+      <span class="pill">Zero-Replay Continual Learning</span>
+    </div>
+  </section>
+
+  <!-- KPI Strip -->
+  <section class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-lbl">Zero-Replay 10R 継続学習</div>
+      <div class="kpi-num">34 / 50</div>
+      <div class="kpi-sub">LoRA (4/50) の 8.5× · KL 27.8×↓</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">教師ゼロ自己進化 RLVR</div>
+      <div class="kpi-num">4 → 7 / 12</div>
+      <div class="kpi-sub">+75% 成長 · OOD KL 12.6×↓</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">新発明 PHOTON-Pulse 想起</div>
+      <div class="kpi-num">32.0%</div>
+      <div class="kpi-sub">本家固定 4.7× · 選択性 412.5×</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">再学習ゼロ 4K 視覚高速化</div>
+      <div class="kpi-num">22.3× ↑</div>
+      <div class="kpi-sub">4K 6/6満点 · 12パネル狙撃 6/6</div>
+    </div>
+  </section>
+
+  <!-- 5 Core Research & Inventions -->
+  <h2 id="inventions">5 大独自研究・新発明</h2>
+  <div class="grid-2">
+    <article class="card">
+      <h3><span>1. S²-AdaptiveOrthoSlot</span><span class="tag">Zero-Replay 継続学習</span></h3>
+      <p>重み空間の非衝突スロット凍結（衝突率 0.0%）× 活性 Null-Space 射影 × 上位特異エネルギー比 ρ に応じた適応スペクトルゲートで、過去データなしで事実と書式スキルを忘却なく積み上げる継続学習エンジン。</p>
+      <div class="metrics">
+        <span class="metric">10R 50問: <strong>34/50</strong> (LoRA 8.5×)</span>
+        <span class="metric">4B 混合3R: <strong>忘却0% / GK 30/30</strong></span>
+      </div>
+      <a href="https://github.com/asahi1119/aether-frontier-ai/blob/main/docs/paper_s2_orthoslot_continual.md" target="_blank" rel="noopener">論文詳報を読む →</a>
+    </article>
+
+    <article class="card">
+      <h3><span>2. ゼロ忘却・自己進化 RLVR ループ</span><span class="tag">外部教師データ 0</span></h3>
+      <p>モデル自身が Python コードを生成し、ローカル単体テストを通過した自己発見解のみを <code>S²-AdaptiveOrthoSlot</code> で 3 ドメイン連続焼き込み。LoRA と同等の未見成長を 12.6 分の 1 の OOD ドリフトで達成。</p>
+      <div class="metrics">
+        <span class="metric">未見12問: <strong>4→7/12 (+75%)</strong></span>
+        <span class="metric">OOD KL: <strong>0.00156 (飽和)</strong></span>
+      </div>
+      <a href="https://github.com/asahi1119/aether-frontier-ai/blob/main/src/mini_llm/surgery/exp_self_evolving_rlvr_orthoslot.py" target="_blank" rel="noopener">再現コードを見る →</a>
+    </article>
+
+    <article class="card">
+      <h3><span>3. 新発明 PHOTON-Pulse × S²-Titans</span><span class="tag">動的マルチ解像度 LLM</span></h3>
+      <p>本家 PHOTON の固定チャンク長による情報潰れと単一 Top-Down ボトルネックを解消。自己教師あり境界ルーターが冗長文脈を 8× 圧縮し、高驚き度トークンだけパルス記憶バンクへ濃縮してローカル Cross-Readout。</p>
+      <div class="metrics">
+        <span class="metric">MQAR想起: <strong>32.0%</strong> (Flat 2.5×)</span>
+        <span class="metric">垂直階層+S²: <strong>KV 19.2×↓</strong></span>
+      </div>
+      <a href="https://github.com/asahi1119/aether-frontier-ai/blob/main/docs/invention_photon_pulse.md" target="_blank" rel="noopener">新発明レポートを読む →</a>
+    </article>
+
+    <article class="card">
+      <h3><span>4. Query-Guided Spatial PHOTON v2</span><span class="tag">再学習ゼロ 4K VLM</span></h3>
+      <p>4K 画像（8,160 視覚トークン）を粗スキャン＋質問誘導（Scout-and-Sniper）で狙撃拡大。全面ぎっしり 12 パネルの超高密度 4K ダッシュボードでも既存 <code>Qwen3.5-4B</code> を再学習ゼロで 16.8× 省トークン・5/6（狙撃 6/6）へ引き上げ。</p>
+      <div class="metrics">
+        <span class="metric">4K 6問: <strong>6/6 (ViT 22.3×↑)</strong></span>
+        <span class="metric">12パネル: <strong>v1 1/6 → v2 5/6</strong></span>
+      </div>
+      <a href="https://github.com/asahi1119/aether-frontier-ai/blob/main/src/mini_llm/frontier/spatial_photon.py" target="_blank" rel="noopener">実装コードを見る →</a>
+    </article>
+  </div>
+
+  <!-- Interactive SVG Benchmark Charts -->
+  <h2 id="benchmarks">実測ベンチマーク比較（RTX 4070 12GB）</h2>
+  <div class="grid-2">
+    <div class="card">
+      <h3><span>10 ラウンド Zero-Replay 耐久 (50 事実)</span><span class="tag">Qwen3-1.7B</span></h3>
+      <p>終盤 6 層共有の <code>S²-AdaptiveOrthoSlot</code> が 34/50 で圧勝。LoRA は R1–8 が全滅し一般常識も崩壊。</p>
+      <div class="chart-box" id="chart-10r"></div>
+    </div>
+    <div class="card">
+      <h3><span>PHOTON-Pulse 連想想起 (未見 500 問)</span><span class="tag">新発明①</span></h3>
+      <p>ラベルなし選択性 412.5× でノイズを 8× 圧縮し、Flat の 1/5 の KV 容量で Flat すら 2.5 倍凌駕。</p>
+      <div class="chart-box" id="chart-pulse"></div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:14px;">
+    <h3><span>4K 超高密度 12 パネル VLM 対決 &amp; Sparse MoE 三重直交サマリー</span><span class="tag">新発明② &amp; MoE</span></h3>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>実験タスク</th>
+            <th>ベースライン</th>
+            <th>提案手法（独自実装）</th>
+            <th class="num">改善倍率 / 圧縮率</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="hl">
+            <td>4K スクショ読解 (4B, 6問)</td>
+            <td>縮小 0/6 · 原寸 ViT 3,622ms</td>
+            <td>Spatial PHOTON v1: <strong>6/6</strong> · 162ms</td>
+            <td class="num">ViT 22.3×↑ / Tok 17.4×↓</td>
+          </tr>
+          <tr class="hl">
+            <td>12パネル超高密度 4K (4B, 6問)</td>
+            <td>v1 (エッジのみ) 1/6 · 564t</td>
+            <td>Query-Guided v2: <strong>5/6 (狙撃6/6)</strong> · 487t</td>
+            <td class="num">正答 5.0×↑ / 4K比 16.8×↓</td>
+          </tr>
+          <tr>
+            <td>垂直階層 MiniLLM × S²-Titans</td>
+            <td>Flat-6L: PPL 25.65 · 57.7t/s · 1.18MB</td>
+            <td>PHOTON-C4+S²: <strong>25.26</strong> · 134.8t/s · 61KB</td>
+            <td class="num">KV 19.2×↓ / 速度 2.34×↑</td>
+          </tr>
+          <tr>
+            <td>Sparse MoE 継続学習 (16Exp, 8R)</td>
+            <td>AdamW: 忘却 0.060 · Drift 0.215</td>
+            <td>Expert-OrthoSlot (12.5%): 0.017 / <strong>0.090</strong></td>
+            <td class="num">忘却 3.6×↓ / Drift 2.4×↓</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- 3-Tier Unified Architecture -->
+  <h2 id="architecture">3 階層記憶 × Web アプリ統合アーキテクチャ</h2>
+  <div class="arch-grid">
+    <div class="arch-box">
+      <h4>L1 · PHOTON 厳密検索 &amp; Spatial v2</h4>
+      <p>未学習資料を劣化ゼロで即時参照（5/5 厳密一致・一般常識誤発火 0/50）。高解像度画像は再学習ゼロで 4K → ~470 tok へ圧縮。</p>
+    </div>
+    <div class="arch-box l2">
+      <h4>L2 · PHOTON-Pulse &amp; S²-Titans 短期脳</h4>
+      <p>推論中の驚き度に応じた動的マルチ解像度デコードと WHT <code>q4_0</code> KV キャッシュ、推論時 OOD 忘却 23.7× 削減の <code>S²-Slot</code> 短期記憶。</p>
+    </div>
+    <div class="arch-box l3">
+      <h4>L3 · S²-AdaptiveOrthoSlot 永続学習</h4>
+      <p>Web UI（<code>mini-llm-app</code>）から直前会話やルールを 1 クリックで学習キューへ予約し、Zero-Replay で重みへ永続統合。</p>
+    </div>
+  </div>
+
+  <!-- Scientific Honesty -->
+  <h2 id="honesty">科学的な誠実さ：反証から得た 3 つの設計教訓</h2>
+  <div class="note-list">
+    <div class="note-card">
+      <h4>反証①：固定 SVD 除去の書式崩壊</h4>
+      <p>4B モデルの JSON 書式スキルでは上位特異値に 35.9% のエネルギーが集中し固定除去が 0/10 へ崩壊。この発見が <code>Adaptive Spectral Gate</code>（0/10 → 8/10, 忘却 0%）の直接の契機となった。</p>
+    </div>
+    <div class="note-card">
+      <h4>反証②：浅層シャード分割の逆効果</h4>
+      <p>10R 耐久で浅い層へ分散すると OOD KL は下がる一方、後段層更新で表現が非線形に歪み保持数が低下（34 → 25 → 16）。終盤 6 層共有＋層内直交化の最適性を実証。</p>
+    </div>
+    <div class="note-card">
+      <h4>現在地の限界と次期課題</h4>
+      <p>自己進化 RLVR（1.7B）・PHOTON-Pulse（MQAR）・MoE（16Exp）は 12GB GPU での原理実証規模。35B MoE 実機や 32K 自然言語長文へのスケールが今後の課題。</p>
+    </div>
+  </div>
+
+  <footer class="footer">
+    <span>Aether Frontier AI &amp; MiniLLM — Built &amp; Verified on RTX 4070 (12GB)</span>
+    <span><a href="https://github.com/asahi1119/aether-frontier-ai" target="_blank" rel="noopener">GitHub Repo</a> · <a href="https://github.com/asahi1119/aether-frontier-ai/blob/main/docs/PORTFOLIO.md" target="_blank" rel="noopener">Markdown版</a> · <a href="https://github.com/asahi1119/aether-frontier-ai/blob/main/docs/paper_s2_orthoslot_continual.md" target="_blank" rel="noopener">論文詳報</a> · <a href="https://github.com/asahi1119/aether-frontier-ai/blob/main/docs/invention_photon_pulse.md" target="_blank" rel="noopener">新発明詳報</a></span>
+  </footer>
+</div>
+
+<script>
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute("data-theme");
+  document.documentElement.setAttribute("data-theme", cur === "light" ? "dark" : "light");
+}
+
+(function () {
+  const ns = "http://www.w3.org/2000/svg";
+  function el(tag, attrs, text) {
+    const node = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, String(v));
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function renderHBar(id, rows, maxVal, fmtVal) {
+    const root = document.getElementById(id);
+    const W = 400, H = 175, padL = 112, padR = 104, padT = 8, padB = 8;
+    const pw = W - padL - padR;
+    const svg = el("svg", { viewBox: `0 0 ${W} ${H}` });
+    const rowH = (H - padT - padB) / rows.length;
+    rows.forEach((r, i) => {
+      const y = padT + i * rowH;
+      const bw = Math.max(8, (r.val / maxVal) * pw);
+      svg.appendChild(el("text", {
+        x: padL - 8, y: y + rowH * 0.54, "text-anchor": "end",
+        "font-size": 11, "font-weight": r.hl ? 700 : 400,
+        fill: r.hl ? "var(--text)" : "var(--muted)"
+      }, r.name));
+      svg.appendChild(el("rect", { x: padL, y: y + 6, width: pw, height: 18, rx: 4, fill: "var(--surface-2)" }));
+      svg.appendChild(el("rect", { x: padL, y: y + 6, width: bw, height: 18, rx: 4, fill: r.color }));
+      svg.appendChild(el("text", {
+        x: padL + pw + 8, y: y + 19, "text-anchor": "start",
+        "font-size": 11, "font-weight": r.hl ? 700 : 500, fill: "var(--text)"
+      }, fmtVal(r.val)));
+      svg.appendChild(el("text", {
+        x: W - 2, y: y + 19, "text-anchor": "end",
+        "font-size": 10, fill: "var(--muted)"
+      }, r.sub));
+    });
+    root.appendChild(svg);
+  }
+
+  renderHBar("chart-10r", [
+    { name: "S² v1 (終盤6層)", val: 34, sub: "KL 0.019", color: "var(--accent)", hl: true },
+    { name: "v2 Shard2 (12層)", val: 25, sub: "KL 0.015", color: "var(--accent-2)", hl: false },
+    { name: "AdamW-Seq", val: 20, sub: "KL 0.142", color: "var(--warn)", hl: false },
+    { name: "v2 Shard3 (15層)", val: 16, sub: "KL 0.015", color: "var(--accent-2)", hl: false },
+    { name: "LoRA-r16-Seq", val: 4, sub: "KL 0.539", color: "var(--danger)", hl: false },
+  ], 50, v => `${v}/50`);
+
+  renderHBar("chart-pulse", [
+    { name: "PHOTON-Pulse", val: 32.0, sub: "KV 11.2KB", color: "var(--accent)", hl: true },
+    { name: "Flat-MiniLLM", val: 12.8, sub: "KV 55.8KB", color: "var(--accent-2)", hl: false },
+    { name: "Fixed-C8", val: 7.0, sub: "KV 7.3KB", color: "var(--danger)", hl: false },
+    { name: "Fixed-C4", val: 6.8, sub: "KV 11.6KB", color: "var(--danger)", hl: false },
+  ], 36, v => `${v.toFixed(1)}%`);
+})();
+</script>
+</body>
+</html>

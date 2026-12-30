@@ -1,0 +1,150 @@
+<p align="center">
+  <img src="assets/icon.svg" width="76" height="76" alt="Aether Frontier AI & MiniLLM">
+</p>
+
+<h1 align="center">Aether Frontier AI &amp; MiniLLM</h1>
+
+<p align="center">
+  <strong>家庭用 GPU 1 枚（RTX 4070 12GB）で、ゼロ忘却継続学習・自己進化 RLVR・動的マルチ解像度 PHOTON・ローカル Web アプリまでを一貫研究開発した自作 AI プラットフォーム</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white" alt="Python 3.12+">
+  <img src="https://img.shields.io/badge/PyTorch-2.6+%20CUDA-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
+  <img src="https://img.shields.io/badge/Tests-46%20Passed-2EA043" alt="46 Passed">
+  <img src="https://img.shields.io/badge/Hardware-RTX%204070%2012GB-76B900?logo=nvidia&logoColor=white" alt="RTX 4070">
+  <img src="https://img.shields.io/badge/Portfolio-docs%2Findex.html-6366F1" alt="Portfolio">
+</p>
+
+---
+
+## プロジェクト概要
+
+本リポジトリは、単なる既存 LLM のラッパーではなく、**「既存モデルの重み空間・継続学習アルゴリズムの独自発明」**、**「PyTorch ゼロ実装の独自階層言語モデル（MiniLLM / PHOTON-Pulse / S²-Titans）」**、**「再学習ゼロの 4K 視覚高速化エンジン（Spatial PHOTON v1/v2）」**、そしてそれらを統合した **「ローカル万能 AI Web アプリ（`mini-llm-app`）」** を 1 つのコードベースに結実させた研究開発プロジェクトです。
+
+- **公開ポートフォリオサイト（GitHub Pages）**: [https://asahi1119.github.io/aether-frontier-ai/](https://asahi1119.github.io/aether-frontier-ai/)（ソース: [docs/index.html](docs/index.html)）
+- **ポートフォリオ（Markdown 詳報）**: [docs/PORTFOLIO.md](docs/PORTFOLIO.md)
+- **独自研究論文・技術レポート**:
+  - [S²-OrthoSlot & Adaptive Spectral Gate（Zero-Replay 連続学習・自己進化 RLVR・MoE）](docs/paper_s2_orthoslot_continual.md) / [LaTeX 原稿](paper/main.tex)
+  - [Unified Adaptive-Resolution PHOTON（新発明 PHOTON-Pulse × Query-Guided Spatial PHOTON v2）](docs/invention_photon_pulse.md)
+  - [スペクトル対座標パラドックス（1-Bit / スパース 3 値 Fast Weights）](docs/paper_spectral_coordinate_paradox.md)
+
+---
+
+## 5 大独自研究・発明と実測ハイライト（すべて RTX 4070 12GB 実測）
+
+| # | 研究テーマ / 独自発明 | 解いた課題 | 実測ハイライト（対ベースライン比較） | 主な実装 |
+|---|---|---|---|---|
+| **1** | **`S²-AdaptiveOrthoSlot`**<br>二重直交スパース 3 値継続学習＋適応スペクトルゲート | 過去データなし（Zero-Replay）の連続追加学習で LoRA / AdamW が破滅的忘却する問題 | ・**10R 連続 50 新事実（1.7B）**: **`34/50`**（LoRA `4/50` の **8.5×**、OOD KL **27.8× 削減**）<br>・**4B 混合スキル＋知識 3R**: **`17/30`**（R1 `8→8`・R2 `3→3` **忘却 0%**、GK **30/30 満点**、OOD KL **11.0× 削減**） | [cartridge.py](src/mini_llm/frontier/cartridge.py) |
+| **2** | **ゼロ忘却・自己進化 RLVR ループ** | 外部教師データなしでコーディング能力を連続自己成長させると OOD 分布が劣化する問題 | ・3 ドメイン Python テスト自動検証のみで未見難問 **`4/12 → 7/12`（+75% 成長）**<br>・LoRA と同等の進化幅のまま既存 GK `28/30`・Code `6/6` 無傷、OOD KL **12.6× 削減（`0.00156` で飽和）** | [exp_self_evolving_rlvr_orthoslot.py](src/mini_llm/surgery/exp_self_evolving_rlvr_orthoslot.py) |
+| **3** | **`PHOTON-Pulse`（新発明①）**<br>動的サプライズ階層デコーダ × パルス記憶バンク × `S²-Titans` | 本家 PHOTON の「固定チャンク長 $C$ による重要情報の潰れ」と「単一 Top-Down 状態ボトルネック」 | ・**未見 500 問 MQAR 想起**: **`32.0%`**（本家固定 PHOTON `6.8%` の **4.7×**、標準 Transformer `12.8%` の **2.5×**）<br>・ラベルなし重要箇所選択性 **`412.5×`**、KV メモリ Flat 比 **5.0× 圧縮**（厳密因果＆RecGen 完全一致）<br>・垂直階層＋`S²-Titans` 融合で WHT `q4_0` KV **19.2× 圧縮**・速度 **2.34×**・Val PPL 最良化 | [photon_pulse.py](src/mini_llm/photon_pulse.py)<br>[photon_hierarchy.py](src/mini_llm/photon_hierarchy.py) |
+| **4** | **`Query-Guided Spatial PHOTON v2`（新発明②）**<br>再学習ゼロ・Scout-and-Sniper 4K 視覚高速化 | 4K 画像（8,160 視覚トークン）を既存 VLM に通すと激重、一方エッジ密度のみの v1 は全面密集画面で迷う問題 | ・**4K スクショ 6 問（Qwen3.5-4B BF16）**: 単純縮小 `0/6` → Spatial PHOTON **`6/6`（100%）**、ViT **22.3× 高速**（`3,622 → 162 ms`）<br>・**12 パネル超高密度 4K 6 問**: v1 `1/6` → **Query-Guided v2 `5/6`（Scout 狙撃 6/6 = 100%）**、トークン **16.8× 削減**・ViT **82 ms** | [spatial_photon.py](src/mini_llm/frontier/spatial_photon.py) |
+| **5** | **Sparse MoE 三重直交 `Expert-OrthoSlot`** &amp; **3 階層記憶 Web アプリ** | 256 エキスパート級 MoE での効率的継続学習と、日々の対話・視覚・永続学習の統合 UI | ・16-expert Top-2 MoE (8R, 3-seed): 更新わずか **12.5%** で R1 忘却 **3.6×↓**、OOD ドリフト **2.4×↓（最良）**<br>・`mini-llm-app` に L1 PHOTON 検索・L3 `S²-OrthoSlot` キュー API/UI・Spatial PHOTON v1/v2 API を統合 | [expert_orthoslot.py](src/mini_llm/frontier/expert_orthoslot.py)<br>[server.py](src/mini_llm/frontier/server.py) |
+
+---
+
+## 全体アーキテクチャ（3 階層記憶 × 動的マルチ解像度）
+
+```mermaid
+flowchart LR
+  User["ユーザー入力 (テキスト / 資料 / 4K画像)"] --> L1["L1: PHOTON 厳密検索記憶<br/>(未学習資料 5/5 · 誤発火 0/50)"]
+  User --> Vision["Spatial PHOTON v1 / v2<br/>(再学習ゼロ · 4K 16.8x〜17.4x圧縮)"]
+  L1 --> Brain["推論・生成エンジン<br/>(MiniLLM / PHOTON-Pulse / Qwen3.5-4B)"]
+  Vision --> Brain
+  Brain <--> L2["L2: S²-Titans 短期脳 & WHT q4_0 KV<br/>(推論時 OOD忘却 23.7x↓ · KV 19.2x↓)"]
+  Brain <--> L3["L3: S²-AdaptiveOrthoSlot 永続学習<br/>(Zero-Replay · 自己進化 RLVR · MoE 三重直交)"]
+  L3 --> Web["Web アプリ (mini-llm-app)<br/>チャット / L3学習予約 / Spatial PHOTON UI"]
+```
+
+---
+
+## 科学的な誠実さ：反証と現在地の限界
+
+本プロジェクトでは、うまくいった結果だけでなく **仮説が反証された実験と限界** も隠さず記録し、次の設計へ活かしています。
+
+1. **固定 `drop_top_svd=2` が 4B の厳密 JSON 書式スキルで `0/10` に崩壊** → 生更新の Top-2 特異エネルギー比が事実（19.8%）と書式スキル（35.9%）で異なる「双対法則」を発見し、`Adaptive Spectral Gate` の発明へ直結（`0/10 → 8/10`, 忘却 0%）。
+2. **10 ラウンド耐久での浅層シャード分割（Layer-Sharding v2）は逆効果** → OOD KL は下がる（`0.019 → 0.015`）一方、浅い層の表現が後段層更新で非線形に歪み長期保持が低下（`34/50 → 25/50 → 16/50`）。**「終盤 6 層共有＋層内 Null-Space 直交化」が最適**であることを実証。
+3. **実験規模の現在地** → 自己進化 RLVR は 1.7B・3 ドメイン（未見 12 問）、`PHOTON-Pulse` は MQAR 合成 500 クエリ、`Expert-OrthoSlot` は 16-expert MoE での検証であり、35B MoE 実機（BF16/FP8）や 32K 自然言語長文へのスケールは 48GB+ GPU 環境での次期課題です。
+
+---
+
+## クイックスタート
+
+### 1. セットアップ（Python 3.12+ / `uv`）
+
+```powershell
+uv sync --extra dev
+# 大規模モデル改造・VLM 実験も行う場合
+uv sync --extra dev --extra surgery
+```
+
+### 2. 万能ローカル AI Web アプリを起動（`mini-llm-app`）
+
+```powershell
+uv run mini-llm-app --open
+# 同一 Wi-Fi のスマホからもアクセスする場合
+uv run mini-llm-app --host 0.0.0.0 --port 7860
+```
+
+主なエンドポイント:
+- `GET /api/continual/status` / `POST /api/continual/queue` — L3 `S²-OrthoSlot` セッション状態＆ワンクリック学習予約
+- `POST /api/vision/spatial-photon` / `POST /api/vision/spatial-photon-v2` — 再学習なし 4K 視覚圧縮＆質問誘導 Scout-and-Sniper 計画
+- `GET /api/photon/extensions` — 階層デコーダ・`PHOTON-Pulse`・Spatial PHOTON 稼働状況
+
+### 3. 独自研究・新発明の再現実験コマンド
+
+```powershell
+# 全 46 件の単体・統合テストを実行（CPU のみでも約 25 秒で完走）
+uv run pytest -v
+
+# 1. PHOTON-Pulse（新発明①）vs 本家固定 PHOTON vs Flat Transformer
+uv run python src/mini_llm/surgery/exp_photon_pulse_invention.py
+
+# 2. PHOTON 垂直階層 MiniLLM × S²-Titans ベンチマーク
+uv run python src/mini_llm/surgery/exp_photon_hierarchical_minillm.py
+
+# 3. Query-Guided Spatial PHOTON v2（新発明②）on 12 パネル超高密度 4K（要 Qwen3.5-4B）
+uv run python src/mini_llm/surgery/exp_query_guided_spatial_photon_v2.py
+
+# 4. ゼロ忘却・自己進化 RLVR ループ（要 Qwen3-1.7B）
+uv run python src/mini_llm/surgery/exp_self_evolving_rlvr_orthoslot.py
+
+# 5. Sparse MoE 三重直交 Expert-OrthoSlot 検証（CPU / GPU どちらでも ~20 秒）
+uv run python src/mini_llm/surgery/exp_moe_expert_orthoslot.py
+```
+
+---
+
+## ディレクトリ構成
+
+```text
+src/mini_llm/
+  ├── model.py                  # 自作 MiniLLM 本体（GQA + QK-Norm + RoPE + SwiGLU + Recurrent Depth）
+  ├── neural_memory.py          # Titans / S²-Titans 短期脳（Meta-TTT 微分可能メタ記憶）
+  ├── kv_cache.py               # Walsh-Hadamard 回転 q4_0 / q8_0 KV 量子化 + Attention Sink 保護
+  ├── photon_hierarchy.py       # 本家 PHOTON 垂直マルチ解像度デコーダ（Bottom-Up → RecGen → Top-Down）
+  ├── photon_pulse.py           # ★ 新発明①: PHOTON-Pulse（動的サプライズ境界 + パルス記憶バンク Cross-Readout）
+  ├── frontier/
+  │   ├── cartridge.py          # ★ S²-AdaptiveOrthoSlot 継続学習エンジン & 1-Bit / スパース3値カートリッジ
+  │   ├── expert_orthoslot.py   # ★ Sparse MoE 向け三重直交 Expert-OrthoSlot マネージャ
+  │   ├── spatial_photon.py     # ★ 新発明②: 再学習ゼロ Spatial PHOTON v1 & Query-Guided v2
+  │   ├── unified_photon.py     # L1 PHOTON × L2 S²-Titans × L3 S²-OrthoSlot 3 階層統合エンジン
+  │   ├── server.py             # HTTP + SSE Web サーバー（mini-llm-app）
+  │   └── web/index.html        # ローカル AI ブラウザ UI（L3 予約 & Spatial PHOTON UI 統合）
+  └── surgery/                  # 全再現実験スクリプト群（10R 耐久 / 4B 混合 / 自己進化 RLVR / 4K VLM 等）
+docs/
+  ├── index.html                # Web 公開・GitHub Pages 対応ポートフォリオサイト
+  ├── PORTFOLIO.md              # 採用・技術紹介用ポートフォリオ詳報（Markdown）
+  ├── paper_s2_orthoslot_continual.md
+  ├── invention_photon_pulse.md
+  └── paper_spectral_coordinate_paradox.md
+paper/                          # arXiv 提出形式 LaTeX 論文一式（main.tex, references.bib, figures/）
+tests/                          # 全 46 件の単体・統合テストスイート
+```
+
+---
+
+## ライセンス・開発環境
+
+- 開発・検証環境: Windows 11 / Python 3.12 / PyTorch 2.11 (CUDA 12.8) / NVIDIA GeForce RTX 4070 (12GB VRAM)
+- 外部基盤モデル（`Qwen/Qwen3-1.7B`, `Qwen/Qwen3.5-4B` 等）は各配布元のライセンスに従い、リポジトリ内にはモデル重みや個人データを含めていません。

@@ -1,0 +1,1005 @@
+"""万能ローカルフロンティアAI用の HTTP + SSE ストリーミング Web サーバー（mini-llm-app）.
+
+追加パッケージ不要（Python 標準ライブラリの ThreadingHTTPServer のみ）で動作し、
+手元の Qwen3.8-27B (PHOTON CUDA + q4_0) / OpenAI 互換 API / 自作 MiniLLM を
+Claude / ChatGPT 風のブラウザ UI から快適に操作できます。
+
+起動例:
+    uv run mini-llm-app
+    uv run mini-llm-app --host 0.0.0.0 --port 7860
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import json
+import socket
+import subprocess
+import sys
+import threading
+import webbrowser
+from dataclasses import asdict
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+from mini_llm.frontier.agent import UniversalAgent
+from mini_llm.frontier.backends import (
+    AetherGGUFBackend,
+    AetherLoRABackend,
+    GraftedModelBackend,
+    LLMBackend,
+    MiniLLMBackend,
+    OpenAICompatBackend,
+    PhotonBackend,
+    detect_local_photon_assets,
+)
+from mini_llm.frontier.cartridge import CartridgeRegistry, ContinualOrthoSlotSession
+from mini_llm.frontier.council import CouncilBackend, detect_local_27b_gguf, detect_local_35b_moe_gguf
+from mini_llm.frontier.memory import ConversationStore, MemoryStore
+from mini_llm.frontier.playbook import SelfEvolvingPlaybook
+from mini_llm.frontier.sandbox import run_python_sandbox
+from mini_llm.frontier.spatial_photon import QueryGuidedSpatialPhoton, SpatialPhotonEngine
+
+WEB_INDEX_PATH = Path(__file__).resolve().parent / "web" / "index.html"
+
+
+def list_available_models(base_dir: Path | None = None) -> list[dict]:
+    """ローカルで即切替できる利用可能モデル一覧を自動検出する."""
+    root = (base_dir or Path.cwd()).resolve()
+    ckpt = root / "checkpoints"
+    models: list[dict] = []
+
+    q4 = ckpt / "Aether-Qwen3.5-9B-v1" / "gguf" / "Qwen3.5-9B-Q4_K_M.gguf"
+    lora_v1 = ckpt / "Aether-Qwen3.5-9B-v1" / "Aether-Qwen3.5-9B-v1-lora-f16.gguf"
+    llmjp42_cand = ckpt / "LLM-jp-4.2-8B-thinking" / "gguf" / "llm-jp-4.2-8b-thinking-Q4_K_M.gguf"
+    if q4.is_file() and llmjp42_cand.is_file():
+        has_35b = detect_local_35b_moe_gguf(root) is not None
+        has_27b = detect_local_27b_gguf(root) is not None
+        if has_35b:
+            c_label = "👑 Frontier v6.5 Council (Spec分解 × Traceback修復 × 8B異系統Critic × 35B MoE)"
+        elif has_27b:
+            c_label = "👑 Frontier v6.5 Council (Spec分解 × Traceback修復 × 3-Tier: 9B × LLM-jp × 27B)"
+        else:
+            c_label = "👑 Frontier v6.5 Council (Spec分解 × Traceback修復 × 異系統合議: 9B × LLM-jp)"
+        models.append(
+            {
+                "id": "frontier-v6-council",
+                "label": c_label,
+                "backend": "council",
+                "quant": "q4km",
+                "dflash2": False,
+                "size_gib": round(max(q4.stat().st_size, llmjp42_cand.stat().st_size) / (1024**3), 2),
+                "has_lora": lora_v1.is_file(),
+            }
+        )
+    moe35 = detect_local_35b_moe_gguf(root)
+    if moe35 is not None:
+        models.append(
+            {
+                "id": "qwen36-35b-a3b",
+                "label": f"🔥 {moe35.stem} (35B MoE/活性3B · {round(moe35.stat().st_size / (1024**3), 1)}GB)",
+                "backend": "qwen36-35b-a3b",
+                "quant": "iq3_s",
+                "dflash2": False,
+                "size_gib": round(moe35.stat().st_size / (1024**3), 2),
+                "has_lora": False,
+            }
+        )
+    if q4.is_file():
+        models.append(
+            {
+                "id": "aether-9b-q4km",
+                "label": "★ Aether-9B 王者 (Q4_K_M + LoRA · 5.2GB · 23/24)",
+                "backend": "aether-qwen35",
+                "quant": "q4km",
+                "dflash2": False,
+                "size_gib": round(q4.stat().st_size / (1024**3), 2),
+                "has_lora": lora_v1.is_file(),
+            }
+        )
+
+    iq3 = ckpt / "Aether-Qwen3.5-9B-v1" / "gguf" / "Aether-Qwen3.5-9B-v1-AetherIQ3_M.gguf"
+    if iq3.is_file():
+        models.append(
+            {
+                "id": "aether-9b-iq3m",
+                "label": "⚡ Aether-9B 4GB軽量 (IQ3_M · 4.2GB · 80 tok/s)",
+                "backend": "aether-qwen35",
+                "quant": "iq3m",
+                "dflash2": False,
+                "size_gib": round(iq3.stat().st_size / (1024**3), 2),
+                "has_lora": False,
+            }
+        )
+
+    dflash = ckpt / "Aether-Qwen3.5-9B-v1" / "dflash2" / "qwen3.5-9b-dflash2-Q4_K_M.gguf"
+    if q4.is_file() and dflash.is_file():
+        models.append(
+            {
+                "id": "aether-9b-dflash2",
+                "label": "🚀 Aether-9B DFlash2 2.5倍速 (165 tok/s)",
+                "backend": "aether-qwen35",
+                "quant": "q4km",
+                "dflash2": True,
+                "size_gib": round((q4.stat().st_size + dflash.stat().st_size) / (1024**3), 2),
+                "has_lora": lora_v1.is_file(),
+            }
+        )
+
+    a4b = ckpt / "Aether-Qwen3.5-4B-v1" / "gguf" / "Qwen3.5-4B-Q6_K.gguf"
+    a4b_lora = ckpt / "Aether-Qwen3.5-4B-v1" / "Aether-Qwen3.5-4B-v1-lora-f16.gguf"
+    if a4b.is_file():
+        tag = "Aether-4B-v1" if a4b_lora.is_file() else "Qwen3.5-4B"
+        models.append(
+            {
+                "id": "aether-4b-q6k",
+                "label": f"✨ {tag} 超小型無劣化 (Q6_K · 3.3GB · 102 tok/s)",
+                "backend": "aether-4b",
+                "quant": "q6k",
+                "dflash2": False,
+                "size_gib": round(a4b.stat().st_size / (1024**3), 2),
+                "has_lora": a4b_lora.is_file(),
+            }
+        )
+
+    v7_lora = ckpt / "Aether-Qwen3.5-9B-v7-TriSpec" / "Aether-Qwen3.5-9B-v7-lora-f16.gguf"
+    if q4.is_file() and v7_lora.is_file():
+        models.append(
+            {
+                "id": "aether-9b-v7",
+                "label": "👑 Aether-9B-v7 3専門TIES統合 (Q4_K_M + v7 LoRA)",
+                "backend": "aether-qwen35-v7",
+                "quant": "q4km",
+                "dflash2": False,
+                "size_gib": round(q4.stat().st_size / (1024**3), 2),
+                "has_lora": True,
+            }
+        )
+
+    llmjp42 = ckpt / "LLM-jp-4.2-8B-thinking" / "gguf" / "llm-jp-4.2-8b-thinking-Q4_K_M.gguf"
+    if llmjp42.is_file():
+        models.append(
+            {
+                "id": "llm-jp-4.2-8b",
+                "label": "🇯🇵 LLM-jp-4.2-8B-thinking (NII公式 Q4_K_M · 5.1GB)",
+                "backend": "llm-jp-4.2",
+                "quant": "q4km",
+                "dflash2": False,
+                "size_gib": round(llmjp42.stat().st_size / (1024**3), 2),
+                "has_lora": False,
+            }
+        )
+
+    photon_assets = detect_local_photon_assets()
+    if photon_assets.get("worker") and photon_assets.get("photon_bundle"):
+        pb = Path(photon_assets["photon_bundle"])
+        models.append(
+            {
+                "id": "photon-27b",
+                "label": f"🧠 {pb.stem} PHOTON (27B · 8.6GB)",
+                "backend": "photon",
+                "quant": "iq2_s",
+                "dflash2": False,
+                "size_gib": round(pb.stat().st_size / (1024**3), 2) if pb.is_file() else 8.6,
+                "has_lora": False,
+            }
+        )
+
+    mini_ja = ckpt / "mini_meta_s2_titans_ja" / "latest.pt"
+    if mini_ja.is_file():
+        models.append(
+            {
+                "id": "mini-meta-s2-ja",
+                "label": "🧬 自作 Meta-S²-Titans 脳 v2 (15.25M · 14層 · PHOTON q4_0 + S²-Slot)",
+                "backend": "mini",
+                "quant": "q4_0",
+                "dflash2": False,
+                "size_gib": round(mini_ja.stat().st_size / (1024**3), 3),
+                "has_lora": False,
+            }
+        )
+
+    mini_rec = ckpt / "mini_recurrent_titans" / "latest.pt"
+    if mini_rec.is_file():
+        models.append(
+            {
+                "id": "mini-recurrent",
+                "label": "🧬 自作 MiniLLM (Recurrent Depth + Titans)",
+                "backend": "mini",
+                "quant": "fp16",
+                "dflash2": False,
+                "size_gib": round(mini_rec.stat().st_size / (1024**3), 3),
+                "has_lora": False,
+            }
+        )
+    return models
+
+
+def instantiate_model_by_id(model_id: str, base_dir: Path | None = None) -> tuple[LLMBackend, str]:
+    """モデル ID からバックエンド実体と表示ラベルを生成する."""
+    root = (base_dir or Path.cwd()).resolve()
+    ckpt = root / "checkpoints"
+    if model_id == "frontier-v6-council":
+        return (
+            CouncilBackend(base_dir=root, context=8192),
+            "Frontier v6.4 Council (SWE-Fuzz × 8B異系統Critic × 35B MoE × ngram-k4v)",
+        )
+    if model_id == "qwen36-35b-a3b":
+        m = detect_local_35b_moe_gguf(root)
+        if m is None:
+            raise FileNotFoundError("Qwen3.6-35B-A3B GGUF が見つかりません。")
+        return (
+            AetherGGUFBackend(model_gguf=m, lora_gguf=None, context=8192, kv_cache_type="q8_0", n_cpu_moe=28, timeout_s=300.0),
+            f"{m.stem} (35B MoE / 活性3B · VRAM+RAMハイブリッド)",
+        )
+    if model_id == "aether-9b-q4km":
+        m, l, desc = resolve_aether_qwen35_paths("q4km")
+        return AetherGGUFBackend(model_gguf=m, lora_gguf=l, context=8192), f"Aether-Qwen3.5-9B-v1 ({desc})"
+    if model_id == "aether-9b-iq3m":
+        m, l, desc = resolve_aether_qwen35_paths("iq3m")
+        return AetherGGUFBackend(model_gguf=m, lora_gguf=l, context=8192), f"Aether-Qwen3.5-9B-v1 ({desc})"
+    if model_id == "aether-9b-dflash2":
+        m, l, desc = resolve_aether_qwen35_paths("q4km")
+        draft = ckpt / "Aether-Qwen3.5-9B-v1" / "dflash2" / "qwen3.5-9b-dflash2-Q4_K_M.gguf"
+        return (
+            AetherGGUFBackend(model_gguf=m, lora_gguf=l, draft_gguf=draft, spec_type="draft-dflash2", spec_draft_n_max=16, context=8192),
+            f"Aether-Qwen3.5-9B-v1 ({desc} + DFlash2 Turbo)",
+        )
+    if model_id == "aether-4b-q6k":
+        m = ckpt / "Aether-Qwen3.5-4B-v1" / "gguf" / "Qwen3.5-4B-Q6_K.gguf"
+        l_cand = ckpt / "Aether-Qwen3.5-4B-v1" / "Aether-Qwen3.5-4B-v1-lora-f16.gguf"
+        l = l_cand if l_cand.is_file() else None
+        lbl = "Aether-Qwen3.5-4B-v1 (Q6_K + FP16 LoRA · 3.3GB)" if l else "Qwen3.5-4B (Q6_K · 3.3GB · 102 tok/s)"
+        return AetherGGUFBackend(model_gguf=m, lora_gguf=l, context=8192), lbl
+    if model_id == "aether-9b-v7":
+        m = ckpt / "Aether-Qwen3.5-9B-v1" / "gguf" / "Qwen3.5-9B-Q4_K_M.gguf"
+        l = ckpt / "Aether-Qwen3.5-9B-v7-TriSpec" / "Aether-Qwen3.5-9B-v7-lora-f16.gguf"
+        return AetherGGUFBackend(model_gguf=m, lora_gguf=l, context=8192), "Aether-Qwen3.5-9B-v7-TriSpec (Q4_K_M + 3専門TIES LoRA)"
+    if model_id == "llm-jp-4.2-8b":
+        m = ckpt / "LLM-jp-4.2-8B-thinking" / "gguf" / "llm-jp-4.2-8b-thinking-Q4_K_M.gguf"
+        return AetherGGUFBackend(model_gguf=m, lora_gguf=None, context=8192), "LLM-jp-4.2-8B-thinking (NII公式 Q4_K_M)"
+    if model_id == "photon-27b":
+        assets = detect_local_photon_assets()
+        pb = Path(assets["photon_bundle"]) if assets.get("photon_bundle") else Path("PHOTON")
+        return PhotonBackend(context=16384, exact_tokens=4096, kv_type="q4_0", device="cuda"), f"{pb.name} (PHOTON q4_0)"
+    if model_id == "mini-meta-s2-ja":
+        p = ckpt / "mini_meta_s2_titans_ja" / "latest.pt"
+        return MiniLLMBackend(checkpoint=str(p), kv_type="q4_0"), "MiniLLM Meta-S²-Titans v2 (自作15.25M · PHOTON q4_0)"
+    if model_id == "mini-recurrent":
+        p = ckpt / "mini_recurrent_titans" / "latest.pt"
+        return MiniLLMBackend(checkpoint=str(p), kv_type="q4_0"), "MiniLLM-Recurrent-Titans (自作オリジナル)"
+    raise ValueError(f"未知のモデルIDです: {model_id}")
+
+
+def _detect_lan_ips() -> list[str]:
+    """スマホ等から同一 Wi-Fi / LAN 経由で接続するためのローカル IPv4 アドレス一覧を取得する."""
+    ips: list[str] = []
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            primary = s.getsockname()[0]
+            if primary and not primary.startswith(("127.", "169.254.")):
+                ips.append(primary)
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith(("127.", "169.254.")) and ip not in ips:
+                ips.append(ip)
+    except Exception:
+        pass
+    return ips
+
+
+def _query_gpu_status() -> dict:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.used,memory.free,memory.total", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=3,
+        ).strip()
+        if out:
+            name, used, free, total = [x.strip() for x in out.splitlines()[0].split(",")]
+            return {
+                "gpu": name,
+                "used_mib": int(used),
+                "free_mib": int(free),
+                "total_mib": int(total),
+            }
+    except Exception:
+        pass
+    return {"gpu": "CPU / Unknown", "used_mib": 0, "free_mib": 0, "total_mib": 0}
+
+
+class AppState:
+    """Web サーバー全体で共有するバックエンド・エージェント・ストア状態."""
+
+    def __init__(
+        self,
+        backend: LLMBackend,
+        backend_label: str,
+        data_dir: str | Path = "data/app",
+        listen_port: int = 7860,
+        active_model_id: str = "aether-9b-q4km",
+    ) -> None:
+        self.backend = backend
+        self.backend_label = backend_label
+        self.active_model_id = active_model_id
+        self.listen_port = listen_port
+        base = Path(data_dir)
+        self.memory_store = MemoryStore(base / "memories.json")
+        self.conv_store = ConversationStore(base / "conversations")
+        self.playbook = SelfEvolvingPlaybook(base / "playbook.json")
+        self.workspace_root = Path.cwd().resolve()
+        self.cartridge_registry = CartridgeRegistry(self.workspace_root / "checkpoints" / "cartridges")
+        # 起動時 Sleep-Time 初期化（軽量ファイル一覧＋既定ルールのみ、未登録時のみ実行）
+        if not self.playbook.list_rules(status="active"):
+            self.playbook.run_sleep_consolidation(
+                workspace_root=self.workspace_root,
+                conversations_dir=base / "conversations",
+            )
+        self.agent = UniversalAgent(
+            backend=backend,
+            memory_store=self.memory_store,
+            workspace_root=self.workspace_root,
+            playbook=self.playbook,
+        )
+        self.infer_lock = threading.Lock()
+
+
+def make_handler(state: AppState):
+    class FrontierHTTPHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:
+            # アクセスログは簡潔に stderr へ
+            sys.stderr.write(f"[Web] {self.address_string()} - {format % args}\n")
+
+        def _send_json(self, payload: dict | list, status: int = HTTPStatus.OK) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> dict:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            if path in {"/", "/index.html"}:
+                html_bytes = WEB_INDEX_PATH.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html_bytes)))
+                self.end_headers()
+                self.wfile.write(html_bytes)
+                return
+
+            if path == "/manifest.json":
+                self._send_json(
+                    {
+                        "name": "Aether Frontier AI",
+                        "short_name": "Aether AI",
+                        "start_url": "/",
+                        "display": "standalone",
+                        "background_color": "#0f1117",
+                        "theme_color": "#0f1117",
+                    }
+                )
+                return
+
+            if path == "/api/status":
+                lan_urls = [f"http://{ip}:{state.listen_port}" for ip in _detect_lan_ips()]
+                self._send_json(
+                    {
+                        "model": state.backend_label,
+                        "active_model_id": state.active_model_id,
+                        "gpu": _query_gpu_status(),
+                        "memory_count": len(state.memory_store.list_all()),
+                        "conversation_count": len(state.conv_store.list_summaries()),
+                        "lan_urls": lan_urls,
+                    }
+                )
+                return
+
+            if path == "/api/models":
+                self._send_json(
+                    {
+                        "active_model_id": state.active_model_id,
+                        "active_label": state.backend_label,
+                        "models": list_available_models(state.workspace_root),
+                    }
+                )
+                return
+
+            if path == "/api/conversations":
+                self._send_json({"conversations": state.conv_store.list_summaries()})
+                return
+
+            if path.startswith("/api/conversations/"):
+                conv_id = path.split("/")[-1]
+                conv = state.conv_store.get(conv_id)
+                if conv is None:
+                    self._send_json({"error": "会話が見つかりません"}, HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json(conv)
+                return
+
+            if path == "/api/memories":
+                self._send_json({"memories": [asdict(m) for m in state.memory_store.list_all()]})
+                return
+
+            if path == "/api/cartridges":
+                state.cartridge_registry.refresh()
+                self._send_json({"cartridges": state.cartridge_registry.list_cartridges()})
+                return
+
+            if path == "/api/playbook":
+                self._send_json(
+                    {
+                        "rules": [asdict(r) for r in state.playbook.list_rules()],
+                        "workspace_brief": state.playbook.workspace_brief,
+                        "last_sleep_at": state.playbook.last_sleep_at,
+                    }
+                )
+                return
+
+            if path == "/api/continual/status":
+                q_path = state.workspace_root / "data" / "app" / "continual_queue.jsonl"
+                queue_items: list[dict] = []
+                if q_path.is_file():
+                    for ln in q_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                        ln = ln.strip()
+                        if not ln:
+                            continue
+                        try:
+                            queue_items.append(json.loads(ln))
+                        except Exception:
+                            continue
+
+                sessions: list[dict] = []
+                ckpt_dir = state.workspace_root / "checkpoints"
+                if ckpt_dir.is_dir():
+                    for sp in sorted(ckpt_dir.rglob("*session*.pt"))[:12]:
+                        try:
+                            s = ContinualOrthoSlotSession.load_state(sp)
+                            occ = round(
+                                sum(float(m.float().mean().item()) for m in s.frozen_masks.values())
+                                / max(1, len(s.frozen_masks)),
+                                4,
+                            )
+                            sessions.append(
+                                {
+                                    "name": sp.parent.name + "/" + sp.name,
+                                    "rounds": s.round_count,
+                                    "slot_occupancy": occ,
+                                    "adaptive_gate": s.adaptive_spectral_gate,
+                                    "layers": len(s.layer_shapes),
+                                }
+                            )
+                        except Exception:
+                            continue
+
+                state.cartridge_registry.refresh()
+                self._send_json(
+                    {
+                        "queue_count": len(queue_items),
+                        "queue_recent": queue_items[-8:],
+                        "sessions": sessions,
+                        "cartridges_count": len(state.cartridge_registry.list_cartridges()),
+                    }
+                )
+                return
+
+            if path == "/api/photon/extensions":
+                hier_ckpt = state.workspace_root / "checkpoints" / "Photon-Hierarchical-MiniLLM" / "photon_hier_s2_latest.pt"
+                pulse_ckpt = state.workspace_root / "checkpoints" / "Photon-Pulse-Invention" / "photon_pulse_latest.pt"
+                vlm_rep = state.workspace_root / "checkpoints" / "Spatial-PHOTON-VLM" / "spatial_photon_vlm_report.json"
+                vlm_v2_rep = state.workspace_root / "checkpoints" / "Spatial-PHOTON-v2-Invention" / "spatial_photon_v2_report.json"
+                self._send_json(
+                    {
+                        "spatial_photon": {
+                            "enabled": True,
+                            "zero_retrain": True,
+                            "report_ready": vlm_rep.is_file(),
+                        },
+                        "spatial_photon_v2": {
+                            "enabled": True,
+                            "mode": "query_guided_scout_sniper",
+                            "report_ready": vlm_v2_rep.is_file(),
+                        },
+                        "hierarchical_decoder": {
+                            "enabled": True,
+                            "chunk_size": 4,
+                            "checkpoint_ready": hier_ckpt.is_file(),
+                            "checkpoint": str(hier_ckpt) if hier_ckpt.is_file() else None,
+                        },
+                        "photon_pulse": {
+                            "enabled": True,
+                            "dynamic_chunk_range": [1, 8],
+                            "cross_readout": True,
+                            "checkpoint_ready": pulse_ckpt.is_file(),
+                            "checkpoint": str(pulse_ckpt) if pulse_ckpt.is_file() else None,
+                        },
+                    }
+                )
+                return
+
+            self._send_json({"error": "Not Found"}, HTTPStatus.NOT_FOUND)
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            try:
+                data = self._read_json()
+            except Exception as exc:
+                self._send_json({"error": f"JSON パースエラー: {exc}"}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/conversations":
+                conv = state.conv_store.create(title=str(data.get("title", "新しいチャット")))
+                self._send_json(conv, HTTPStatus.CREATED)
+                return
+
+            if path == "/api/memories":
+                try:
+                    item = state.memory_store.add(
+                        content=str(data.get("content", "")),
+                        category=str(data.get("category", "general")),
+                    )
+                    self._send_json(asdict(item), HTTPStatus.CREATED)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if path.startswith("/api/conversations/") and path.endswith("/documents"):
+                conv_id = path.split("/")[-2]
+                conv = state.conv_store.get(conv_id)
+                if conv is None:
+                    self._send_json({"error": "会話が見つかりません"}, HTTPStatus.NOT_FOUND)
+                    return
+                name = str(data.get("name", "document.txt")).strip() or "document.txt"
+                content = str(data.get("content", ""))
+                if not content.strip():
+                    self._send_json({"error": "文書が空です"}, HTTPStatus.BAD_REQUEST)
+                    return
+                docs = conv.setdefault("documents", [])
+                docs.append({"name": name, "content": content, "chars": len(content)})
+                state.conv_store.save(conv)
+                self._send_json({"documents": [{"name": d["name"], "chars": d["chars"]} for d in docs]})
+                return
+
+            if path == "/api/sleep-consolidate":
+                summary = state.playbook.run_sleep_consolidation(
+                    workspace_root=state.workspace_root,
+                    conversations_dir=state.conv_store.root,
+                )
+                self._send_json(summary)
+                return
+
+            if path == "/api/switch-model":
+                model_id = str(data.get("model_id", "")).strip()
+                if not model_id:
+                    self._send_json({"error": "model_id は必須です"}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    with state.infer_lock:
+                        old_backend = state.backend
+                        try:
+                            old_backend.close()
+                        except Exception:
+                            pass
+                        new_backend, new_label = instantiate_model_by_id(model_id, state.workspace_root)
+                        state.backend = new_backend
+                        state.backend_label = new_label
+                        state.active_model_id = model_id
+                        state.agent.backend = new_backend
+                    self._send_json({"ok": True, "active_model_id": model_id, "model": new_label})
+                except Exception as exc:
+                    self._send_json({"error": f"モデル切替に失敗しました: {exc}"}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/run-python":
+                code = str(data.get("code", "")).strip()
+                if not code:
+                    self._send_json({"error": "実行する Python コードが空です"}, HTTPStatus.BAD_REQUEST)
+                    return
+                res = run_python_sandbox(code, timeout_s=8.0)
+                self._send_json(
+                    {
+                        "passed": res.passed,
+                        "returncode": res.returncode,
+                        "stdout": res.stdout,
+                        "stderr": res.stderr,
+                        "elapsed_s": round(res.elapsed_s, 3),
+                    }
+                )
+                return
+
+            if path == "/api/cartridges/route":
+                q = str(data.get("query", "")).strip()
+                state.cartridge_registry.refresh()
+                best, score, ranking = state.cartridge_registry.route_query(q)
+                self._send_json(
+                    {
+                        "query": q,
+                        "selected": best.to_dict() if best is not None else None,
+                        "score": score,
+                        "ranking": ranking,
+                    }
+                )
+                return
+
+            if path == "/api/undo":
+                # Local Claude Code の直前 file_edit / file_write を 1 クリック復元
+                out = state.agent.tools.execute("file_undo", {})
+                self._send_json({"ok": out.ok, "output": out.output})
+                return
+
+            if path == "/api/vision/spatial-photon":
+                from PIL import Image
+
+                img_b64 = str(data.get("image_base64", "")).strip()
+                img_path_str = str(data.get("image_path", "")).strip()
+                max_rois = max(1, min(6, int(data.get("max_rois", 3))))
+                global_max_tokens = max(64, min(512, int(data.get("global_max_tokens", 192))))
+                try:
+                    if img_b64:
+                        raw_b64 = img_b64.split(",", 1)[1] if "," in img_b64 else img_b64
+                        img = Image.open(io.BytesIO(base64.b64decode(raw_b64))).convert("RGB")
+                    elif img_path_str:
+                        p = Path(img_path_str)
+                        if not p.is_absolute():
+                            p = (state.workspace_root / p).resolve()
+                        if not p.is_file():
+                            self._send_json({"error": f"画像ファイルが見つかりません: {p}"}, HTTPStatus.NOT_FOUND)
+                            return
+                        img = Image.open(p).convert("RGB")
+                    else:
+                        self._send_json({"error": "image_base64 または image_path が必要です"}, HTTPStatus.BAD_REQUEST)
+                        return
+
+                    eng = SpatialPhotonEngine(global_max_tokens=global_max_tokens, max_rois=max_rois)
+                    plan = eng.compress(img)
+                    self._send_json({"ok": True, "plan": plan.summary_dict()})
+                except Exception as exc:
+                    self._send_json({"error": f"Spatial PHOTON 圧縮エラー: {exc}"}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/vision/spatial-photon-v2":
+                from PIL import Image
+
+                img_b64 = str(data.get("image_base64", "")).strip()
+                question = str(data.get("question", "")).strip()
+                cells_in = data.get("cells")
+                grid_rows = max(2, min(6, int(data.get("grid_rows", 3))))
+                grid_cols = max(2, min(6, int(data.get("grid_cols", 4))))
+                try:
+                    if not img_b64:
+                        self._send_json({"error": "image_base64 は必須です"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    raw_b64 = img_b64.split(",", 1)[1] if "," in img_b64 else img_b64
+                    img = Image.open(io.BytesIO(base64.b64decode(raw_b64))).convert("RGB")
+                    v2 = QueryGuidedSpatialPhoton(grid_rows=grid_rows, grid_cols=grid_cols)
+                    scout_img, scout_tok = v2.build_scout_image(img)
+                    scout_prompt = v2.build_scout_prompt(question or "Inspect key details")
+                    out_payload: dict = {
+                        "ok": True,
+                        "orig_size": [img.width, img.height],
+                        "scout_size": [scout_img.width, scout_img.height],
+                        "scout_visual_tokens": scout_tok,
+                        "grid": [grid_rows, grid_cols],
+                        "valid_cells": v2.valid_cells(),
+                        "scout_prompt": scout_prompt,
+                    }
+                    if isinstance(cells_in, list) and cells_in:
+                        picked = v2.parse_scout_cells(" ".join(str(c) for c in cells_in), max_cells=len(cells_in))
+                        _, rois, sniper_tok = v2.crop_sniper_cells(img, picked)
+                        out_payload["picked_cells"] = picked
+                        out_payload["sniper_visual_tokens"] = sniper_tok
+                        out_payload["total_visual_tokens"] = scout_tok + sniper_tok
+                        out_payload["rois"] = [r.to_dict() for r in rois]
+                    self._send_json(out_payload)
+                except Exception as exc:
+                    self._send_json({"error": f"Spatial PHOTON v2 エラー: {exc}"}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/continual/queue":
+                q_txt = str(data.get("q", "")).strip()
+                a_txt = str(data.get("a", "")).strip()
+                label = str(data.get("label", "user_fact")).strip() or "user_fact"
+                if not q_txt or not a_txt:
+                    self._send_json({"error": "q と a は必須です"}, HTTPStatus.BAD_REQUEST)
+                    return
+                q_path = state.workspace_root / "data" / "app" / "continual_queue.jsonl"
+                q_path.parent.mkdir(parents=True, exist_ok=True)
+                entry = {"q": q_txt, "a": a_txt, "label": label}
+                with q_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                self._send_json({"ok": True, "entry": entry}, HTTPStatus.CREATED)
+                return
+
+            if path == "/api/chat/stream":
+                self._handle_chat_stream(data)
+                return
+
+            self._send_json({"error": "Not Found"}, HTTPStatus.NOT_FOUND)
+
+        def do_DELETE(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            if path.startswith("/api/conversations/") and path.endswith("/documents"):
+                conv_id = path.split("/")[-2]
+                conv = state.conv_store.get(conv_id)
+                if conv is None:
+                    self._send_json({"error": "会話が見つかりません"}, HTTPStatus.NOT_FOUND)
+                    return
+                conv["documents"] = []
+                state.conv_store.save(conv)
+                self._send_json({"ok": True})
+                return
+
+            if path.startswith("/api/conversations/"):
+                conv_id = path.split("/")[-1]
+                ok = state.conv_store.delete(conv_id)
+                self._send_json({"ok": ok})
+                return
+
+            if path.startswith("/api/memories/"):
+                mem_id = path.split("/")[-1]
+                ok = state.memory_store.delete(mem_id)
+                self._send_json({"ok": ok})
+                return
+
+            self._send_json({"error": "Not Found"}, HTTPStatus.NOT_FOUND)
+
+        def _handle_chat_stream(self, data: dict) -> None:
+            conv_id = str(data.get("conversation_id", "")).strip()
+            user_message = str(data.get("message", "")).strip()
+            thinking_mode = str(data.get("thinking_mode", "auto"))
+            enable_web = bool(data.get("enable_web", True))
+            enable_python = bool(data.get("enable_python", True))
+            enable_workspace = bool(data.get("enable_workspace", False))
+            enable_workspace_edit = bool(data.get("enable_workspace_edit", False))
+
+            if not user_message:
+                self._send_json({"error": "メッセージが空です"}, HTTPStatus.BAD_REQUEST)
+                return
+
+            conv = state.conv_store.get(conv_id) if conv_id else None
+            if conv is None:
+                conv = state.conv_store.create(title=user_message[:28])
+
+            if not conv["messages"] and conv.get("title") in {"新しいチャット", ""}:
+                conv["title"] = user_message.replace("\n", " ")[:28]
+
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            def emit(event: dict) -> None:
+                chunk = f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode("utf-8")
+                self.wfile.write(chunk)
+                self.wfile.flush()
+
+            emit({"type": "meta", "conversation_id": conv["id"], "title": conv["title"]})
+
+            history = [{"role": m["role"], "content": m["content"]} for m in conv.get("messages", [])]
+            docs = conv.get("documents", [])
+
+            final_event: dict | None = None
+            try:
+                with state.infer_lock:
+                    for ev in state.agent.stream_turn(
+                        history=history,
+                        user_message=user_message,
+                        documents=docs,
+                        thinking_mode=thinking_mode,
+                        enable_web=enable_web,
+                        enable_python=enable_python,
+                        enable_workspace=enable_workspace,
+                        enable_workspace_edit=enable_workspace_edit,
+                    ):
+                        emit(ev)
+                        if ev.get("type") == "done":
+                            final_event = ev
+
+                if final_event is not None:
+                    conv["messages"].append({"role": "user", "content": user_message})
+                    conv["messages"].append(
+                        {
+                            "role": "assistant",
+                            "content": final_event.get("answer", ""),
+                            "thinking": final_event.get("thinking", ""),
+                            "tools_used": final_event.get("tools_used", []),
+                            "elapsed_s": final_event.get("elapsed_s", 0.0),
+                        }
+                    )
+                    state.conv_store.save(conv)
+            except Exception as exc:
+                try:
+                    emit({"type": "error", "message": str(exc)})
+                except Exception:
+                    pass
+
+    return FrontierHTTPHandler
+
+
+def create_server(
+    state: AppState,
+    host: str = "127.0.0.1",
+    port: int = 7860,
+) -> ThreadingHTTPServer:
+    handler_cls = make_handler(state)
+    return ThreadingHTTPServer((host, port), handler_cls)
+
+
+def resolve_aether_qwen35_paths(
+    quant: str = "q4km",
+    aether_gguf: str | None = None,
+    aether_lora_gguf: str = "checkpoints/Aether-8B-v2/Aether-8B-v2-lora-f16.gguf",
+) -> tuple[Path, Path | None, str]:
+    """Aether-Qwen3.5-9B-v1 の量子化プロファイル (q4km / iq4xs / iq3m) から GGUF / LoRA パスと表示名を解決する."""
+    base_dir = Path("checkpoints/Aether-Qwen3.5-9B-v1")
+    custom_lora = aether_lora_gguf != "checkpoints/Aether-8B-v2/Aether-8B-v2-lora-f16.gguf"
+    if quant == "iq3m":
+        model_p = Path(aether_gguf) if aether_gguf else (base_dir / "gguf" / "Aether-Qwen3.5-9B-v1-AetherIQ3_M.gguf")
+        lora_p = Path(aether_lora_gguf) if custom_lora else None
+        desc = "Merged Aether-IQ3_M 4GB級"
+    elif quant == "iq4xs":
+        model_p = Path(aether_gguf) if aether_gguf else (base_dir / "gguf" / "Aether-Qwen3.5-9B-v1-AetherIQ4_XS.gguf")
+        lora_p = Path(aether_lora_gguf) if custom_lora else None
+        desc = "Merged Aether-IQ4_XS"
+    else:
+        model_p = Path(aether_gguf) if aether_gguf else (base_dir / "gguf" / "Qwen3.5-9B-Q4_K_M.gguf")
+        lora_p = Path(aether_lora_gguf) if custom_lora else (base_dir / "Aether-Qwen3.5-9B-v1-lora-f16.gguf")
+        desc = "C++ CUDA Q4_K_M + FP16 LoRA"
+    return model_p, lora_p, desc
+
+
+def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+
+    parser = argparse.ArgumentParser(description="万能ローカルフロンティアAI Web アプリ（Aether Frontier AI）")
+    parser.add_argument("--host", type=str, default="127.0.0.1", help="待受ホスト（0.0.0.0 でLAN内スマホからもアクセス可能）")
+    parser.add_argument("--port", type=int, default=7860, help="ポート番号")
+    parser.add_argument("--backend", type=str, default="photon", choices=["photon", "qwopus", "aether-qwen35", "aether-gguf", "aether", "grafted", "openai", "mini"])
+    parser.add_argument("--aether-dir", type=str, default="checkpoints/Aether-8B-v2/lora_adapter", help="自己進化済み Aether-8B-v2 LoRA アダプタのパス")
+    parser.add_argument("--aether-gguf", type=str, default=None, help="Aether-8B ベース GGUF のパス")
+    parser.add_argument("--aether-lora-gguf", type=str, default="checkpoints/Aether-8B-v2/Aether-8B-v2-lora-f16.gguf", help="Aether-8B LoRA GGUF のパス")
+    parser.add_argument("--quant", type=str, default="q4km", choices=["q4km", "iq4xs", "iq3m"], help="Aether-Qwen3.5-9B-v1 の量子化サイズ選択 (q4km / iq4xs / iq3m=4GB級)")
+    parser.add_argument("--dflash2", action="store_true", help="DFlash2 ブロック拡散投機デコードを有効化（2.5倍速・Opt-in）")
+    parser.add_argument("--draft-gguf", type=str, default=None, help="DFlash2 等のドラフトヘッド GGUF のパス")
+    parser.add_argument("--grafted-dir", type=str, default="checkpoints/aether_qwen_titans", help="改造済み Aether-Qwen-Titans モデルのパス")
+    parser.add_argument("--worker", type=str, default=None)
+    parser.add_argument("--photon-bundle", type=str, default=None)
+    parser.add_argument("--context", type=int, default=32768)
+    parser.add_argument("--exact-tokens", type=int, default=4096)
+    parser.add_argument("--kv-type", type=str, default="q4_0", choices=["f16", "q8_0", "q4_0"])
+    parser.add_argument("--device", type=str, default="cuda", choices=["cuda", "cpu"])
+    parser.add_argument("--base-url", type=str, default="http://127.0.0.1:8080/v1")
+    parser.add_argument("--model", type=str, default="default")
+    parser.add_argument("--api-key", type=str, default="local")
+    parser.add_argument("--checkpoint", type=str, default="checkpoints/hybrid_ja/latest.pt")
+    parser.add_argument("--data-dir", type=str, default="data/app")
+    parser.add_argument("--open", dest="open_browser", action="store_true", help="起動時に自動でブラウザを開く")
+    args = parser.parse_args()
+
+    if args.backend == "photon":
+        assets = detect_local_photon_assets()
+        bundle_name = (Path(args.photon_bundle).name if args.photon_bundle else (assets["photon_bundle"].name if assets["photon_bundle"] else "PHOTON"))
+        backend: LLMBackend = PhotonBackend(
+            worker=args.worker,
+            photon_bundle=args.photon_bundle,
+            context=args.context,
+            exact_tokens=args.exact_tokens,
+            kv_type=args.kv_type,
+            device=args.device,
+        )
+        label = f"{bundle_name} (PHOTON {args.kv_type})"
+    elif args.backend == "qwopus":
+        model_p = Path(args.aether_gguf) if args.aether_gguf else Path("checkpoints/Qwopus3.5-9B-v3/Qwopus3.5-9B-v3.Q4_K_M.gguf")
+        lora_p = Path(args.aether_lora_gguf) if args.aether_lora_gguf != "checkpoints/Aether-8B-v2/Aether-8B-v2-lora-f16.gguf" else None
+        backend = AetherGGUFBackend(
+            model_gguf=model_p,
+            lora_gguf=lora_p,
+            context=min(args.context, 8192),
+        )
+        suffix = f" + {lora_p.parent.name}" if lora_p else ""
+        label = f"Qwopus3.5-9B-v3{suffix} (Opus Distilled Q4_K_M)"
+    elif args.backend == "aether-qwen35":
+        model_p, lora_p, quant_desc = resolve_aether_qwen35_paths(
+            quant=args.quant,
+            aether_gguf=args.aether_gguf,
+            aether_lora_gguf=args.aether_lora_gguf,
+        )
+        default_draft = Path("checkpoints/Aether-Qwen3.5-9B-v1/dflash2/qwen3.5-9b-dflash2-Q4_K_M.gguf")
+        draft_p = Path(args.draft_gguf) if args.draft_gguf else (default_draft if args.dflash2 and default_draft.is_file() else None)
+        backend = AetherGGUFBackend(
+            model_gguf=model_p,
+            lora_gguf=lora_p,
+            draft_gguf=draft_p,
+            spec_type="draft-dflash2",
+            spec_draft_n_max=16,
+            context=min(args.context, 8192),
+        )
+        turbo = " + DFlash2 Turbo" if draft_p else ""
+        label = f"Aether-Qwen3.5-9B-v1 ({quant_desc}{turbo})"
+    elif args.backend == "aether-gguf":
+        backend = AetherGGUFBackend(
+            model_gguf=args.aether_gguf,
+            lora_gguf=args.aether_lora_gguf,
+            context=min(args.context, 16384),
+        )
+        label = f"Aether-8B-v2 (C++ CUDA Q4_K_M + FP16 LoRA)"
+    elif args.backend == "aether":
+        backend = AetherLoRABackend(adapter_dir=args.aether_dir)
+        label = f"{Path(args.aether_dir).parent.name} (4-bit LoRA)"
+    elif args.backend == "grafted":
+        backend = GraftedModelBackend(model_dir=args.grafted_dir, device="auto")
+        label = f"Aether-Qwen-Titans ({Path(args.grafted_dir).name})"
+    elif args.backend == "openai":
+        backend = OpenAICompatBackend(base_url=args.base_url, model=args.model, api_key=args.api_key)
+        label = f"OpenAI API ({args.model})"
+    else:
+        backend = MiniLLMBackend(checkpoint=args.checkpoint, kv_type=args.kv_type)
+        label = f"MiniLLM ({Path(args.checkpoint).parent.name})"
+
+    active_id = "aether-9b-q4km"
+    if args.backend == "aether-qwen35":
+        active_id = "aether-9b-dflash2" if args.dflash2 else ("aether-9b-iq3m" if args.quant == "iq3m" else "aether-9b-q4km")
+    elif args.backend == "photon":
+        active_id = "photon-27b"
+    elif args.backend == "mini":
+        active_id = "mini-recurrent"
+
+    state = AppState(
+        backend=backend,
+        backend_label=label,
+        data_dir=args.data_dir,
+        listen_port=args.port,
+        active_model_id=active_id,
+    )
+    server = create_server(state, host=args.host, port=args.port)
+    url = f"http://{'127.0.0.1' if args.host == '0.0.0.0' else args.host}:{args.port}"
+    lan_urls = [f"http://{ip}:{args.port}" for ip in _detect_lan_ips()] if args.host == "0.0.0.0" else []
+    print("=" * 68)
+    print(f"Aether Frontier AI — 万能ローカルAIサーバー起動")
+    print(f"PC URL    : {url}")
+    if lan_urls:
+        print(f"スマホURL : {', '.join(lan_urls)}  (同一Wi-Fiから接続)")
+    print(f"モデル    : {label}")
+    print(f"機能      : Opus思考 | ワークスペース読取 | Sleep-Time RSEA | Python自動検算 | Web検索")
+    print("=" * 68)
+
+    if args.open_browser:
+        webbrowser.open(url)
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nサーバーを終了します...")
+    finally:
+        server.server_close()
+        backend.close()
+
+
+if __name__ == "__main__":
+    main()

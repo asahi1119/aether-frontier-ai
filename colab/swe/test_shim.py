@@ -1,0 +1,16 @@
+import subprocess, time, os, sys
+D='/content/docker_shim.py'; os.chmod(D,0o755)
+def r(*a,t=60):
+    s=time.time()
+    try: p=subprocess.run([D,*a],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=t); return p.returncode,p.stdout[-300:],round(time.time()-s,1)
+    except subprocess.TimeoutExpired as e: return 'TIMEOUT',(e.output or b'')[-100:],round(time.time()-s,1)
+X=lambda c,**k: r('exec','-w','/tmp','-e','PAGER=cat','t1','bash','-c',c,**k)
+print('run',r('run','-d','--name','t1','-w','/testbed','--rm','docker.io/library/ubuntu:22.04','sleep','2h'))
+print('env',X('pwd; echo $PAGER $HOME $TZ; id -u; cat /etc/os-release|head -1; env|wc -l; ls /content 2>&1'))
+print('rc',X('echo out; echo err >&2; exit 7'))
+print('big',X('seq 1 200000 | md5sum'), subprocess.run('seq 1 200000 | md5sum',shell=True,capture_output=True,text=True).stdout)
+print('biglen',len(subprocess.run([D,'exec','-w','/','t1','bash','-c','seq 1 200000'],capture_output=True,text=True).stdout))
+print('bg',X('sleep 30 & echo started'))
+print('timeout',X('echo a; sleep 50',t=3))
+print('heredoc',X("cat > x.py <<'EOF'\nprint('こんにちは $HOME')\nEOF\ncat x.py; cat <(echo psub); echo z >/dev/null; head -c 4 /dev/urandom|wc -c"))
+print('stop',r('stop','t1')); print('left',subprocess.run('pgrep -af "sleep (30|50)"; ls /content/shim',shell=True,capture_output=True,text=True).stdout)
