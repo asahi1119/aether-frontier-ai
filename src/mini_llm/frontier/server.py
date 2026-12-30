@@ -46,6 +46,12 @@ from mini_llm.frontier.native_backend import AetherNativeBackend
 from mini_llm.frontier.playbook import SelfEvolvingPlaybook
 from mini_llm.frontier.sandbox import run_python_sandbox
 from mini_llm.frontier.spatial_photon import QueryGuidedSpatialPhoton, SpatialPhotonEngine
+from mini_llm.frontier.strata_backend import (
+    StrataBackend,
+    detect_local_qwen4_35b_gguf,
+    detect_local_strata,
+    probe_strata_endpoint,
+)
 from mini_llm.frontier.tools import ToolRegistry
 
 WEB_INDEX_PATH = Path(__file__).resolve().parent / "web" / "index.html"
@@ -90,6 +96,21 @@ def list_available_models(base_dir: Path | None = None) -> list[dict]:
                 "quant": "iq3_s",
                 "dflash2": False,
                 "size_gib": round(moe35.stat().st_size / (1024**3), 2),
+                "has_lora": False,
+            }
+        )
+    qwen4_35b = detect_local_qwen4_35b_gguf(extra_roots=(ckpt / "Qwen4-35B-A3B",))
+    if qwen4_35b is not None:
+        part_files = sorted(qwen4_35b.parent.glob("*.gguf"))
+        tot_sz = sum(f.stat().st_size for f in part_files) if part_files else qwen4_35b.stat().st_size
+        models.append(
+            {
+                "id": "qwen4-35b-a3b",
+                "label": f"🌟 Qwen4-35B-A3B (35B MoE/活性3B · {round(tot_sz / (1024**3), 1)}GB · ローカル配置済)",
+                "backend": "qwen4-35b-a3b",
+                "quant": "ud-iq3_s",
+                "dflash2": False,
+                "size_gib": round(tot_sz / (1024**3), 2),
                 "has_lora": False,
             }
         )
@@ -265,6 +286,23 @@ def instantiate_model_by_id(model_id: str, base_dir: Path | None = None) -> tupl
         return (
             AetherGGUFBackend(model_gguf=m, lora_gguf=None, context=8192, kv_cache_type="q8_0", n_cpu_moe=28, timeout_s=300.0),
             f"{m.stem} (35B MoE / 活性3B · VRAM+RAMハイブリッド)",
+        )
+    if model_id == "qwen4-35b-a3b":
+        m = detect_local_qwen4_35b_gguf(extra_roots=(ckpt / "Qwen4-35B-A3B",))
+        if m is None:
+            raise FileNotFoundError("Qwen4-35B-A3B GGUF が見つかりません。")
+        return (
+            AetherGGUFBackend(model_gguf=m, lora_gguf=None, context=8192, kv_cache_type="q8_0", n_cpu_moe=30, timeout_s=300.0),
+            f"Qwen4-35B-A3B (35B MoE / 活性3B · VRAM+RAMハイブリッド)",
+        )
+    if model_id == "strata-live":
+        st = detect_local_strata(timeout_s=0.5)
+        if not st["online"]:
+            raise RuntimeError(f"Strata サーバーが応答しません ({st['base_url']})。先に `strata launch` を起動してください。")
+        m_name = st["models"][0] if st["models"] else "auto"
+        return (
+            StrataBackend(base_url=st["base_url"], model=m_name),
+            f"Strata 3階層MoE ({m_name} @ {st['base_url']})",
         )
     if model_id == "aether-9b-q4km":
         m, l, desc = resolve_aether_qwen35_paths("q4km")
@@ -577,12 +615,21 @@ def make_handler(state: AppState):
                 )
                 return
 
+            if path == "/api/strata/status":
+                st = detect_local_strata(timeout_s=0.35)
+                strata_rep = state.workspace_root / "checkpoints" / "Strata-OrthoSlot-Fusion" / "strata_orthoslot_fusion_report.json"
+                st["strata_orthoslot_report_ready"] = strata_rep.is_file()
+                st["active"] = isinstance(state.backend, StrataBackend)
+                self._send_json(st)
+                return
+
             if path == "/api/photon/extensions":
                 hier_ckpt = state.workspace_root / "checkpoints" / "Photon-Hierarchical-MiniLLM" / "photon_hier_s2_latest.pt"
                 pulse_ckpt = state.workspace_root / "checkpoints" / "Photon-Pulse-Invention" / "photon_pulse_latest.pt"
                 vlm_rep = state.workspace_root / "checkpoints" / "Spatial-PHOTON-VLM" / "spatial_photon_vlm_report.json"
                 vlm_v2_rep = state.workspace_root / "checkpoints" / "Spatial-PHOTON-v2-Invention" / "spatial_photon_v2_report.json"
                 pulse_kv_rep = state.workspace_root / "checkpoints" / "PulseKV-Invention" / "pulse_kv_showdown_report.json"
+                strata_rep = state.workspace_root / "checkpoints" / "Strata-OrthoSlot-Fusion" / "strata_orthoslot_fusion_report.json"
                 self._send_json(
                     {
                         "spatial_photon": {
@@ -601,6 +648,12 @@ def make_handler(state: AppState):
                             "flash_attn_compatible": True,
                             "wht_q4_ready": True,
                             "report_ready": pulse_kv_rep.is_file(),
+                        },
+                        "strata_orthoslot": {
+                            "enabled": True,
+                            "hot_expert_pinning": True,
+                            "zero_replay_cold_l3": True,
+                            "report_ready": strata_rep.is_file(),
                         },
                         "hierarchical_decoder": {
                             "enabled": True,
@@ -670,6 +723,41 @@ def make_handler(state: AppState):
                     conversations_dir=state.conv_store.root,
                 )
                 self._send_json(summary)
+                return
+
+            if path == "/api/strata/connect":
+                base_url = str(data.get("base_url", "http://127.0.0.1:8080/v1")).strip()
+                model_name = str(data.get("model", "auto")).strip() or "auto"
+                api_key = str(data.get("api_key", "strata-local")).strip() or "strata-local"
+                probe = probe_strata_endpoint(base_url, api_key=api_key, timeout_s=1.5)
+                if not probe.get("online"):
+                    self._send_json(
+                        {"ok": False, "error": f"Strata サーバーに接続できません ({probe['base_url']}): {probe.get('error', '')}"},
+                        HTTPStatus.BAD_GATEWAY,
+                    )
+                    return
+                resolved_model = model_name if model_name != "auto" else (probe["models"][0] if probe["models"] else "auto")
+                with state.infer_lock:
+                    try:
+                        state.backend.close()
+                    except Exception:
+                        pass
+                    new_backend = StrataBackend(base_url=probe["base_url"], model=resolved_model, api_key=api_key)
+                    new_label = f"Strata 3階層MoE ({resolved_model} @ {probe['base_url']})"
+                    state.backend = new_backend
+                    state.backend_label = new_label
+                    state.active_model_id = "strata-live"
+                    state.agent.backend = new_backend
+                self._send_json(
+                    {
+                        "ok": True,
+                        "active_model_id": "strata-live",
+                        "model": new_label,
+                        "base_url": probe["base_url"],
+                        "strata_models": probe["models"],
+                        "latency_ms": probe["latency_ms"],
+                    }
+                )
                 return
 
             if path == "/api/switch-model":
@@ -1070,7 +1158,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="万能ローカルフロンティアAI Web アプリ（Aether Frontier AI）")
     parser.add_argument("--host", type=str, default="127.0.0.1", help="待受ホスト（0.0.0.0 でLAN内スマホからもアクセス可能）")
     parser.add_argument("--port", type=int, default=7860, help="ポート番号")
-    parser.add_argument("--backend", type=str, default="auto", choices=["auto", "photon", "native", "photon-pulse", "qwopus", "aether-qwen35", "aether-gguf", "aether", "grafted", "openai", "mini"])
+    parser.add_argument("--backend", type=str, default="auto", choices=["auto", "strata", "photon", "native", "photon-pulse", "qwopus", "aether-qwen35", "aether-gguf", "aether", "grafted", "openai", "mini"])
+    parser.add_argument("--strata-url", type=str, default=None, help="Strata ローカル OpenAI 互換 API URL (例: http://127.0.0.1:8080/v1)")
     parser.add_argument("--aether-dir", type=str, default="checkpoints/Aether-8B-v2/lora_adapter", help="自己進化済み Aether-8B-v2 LoRA アダプタのパス")
     parser.add_argument("--aether-gguf", type=str, default=None, help="Aether-8B ベース GGUF のパス")
     parser.add_argument("--aether-lora-gguf", type=str, default="checkpoints/Aether-8B-v2/Aether-8B-v2-lora-f16.gguf", help="Aether-8B LoRA GGUF のパス")
@@ -1095,6 +1184,17 @@ def main() -> None:
     active_id = "aether-9b-q4km"
     if args.backend == "auto":
         backend, label, active_id = resolve_auto_backend(Path.cwd().resolve(), kv_type=args.kv_type)
+    elif args.backend == "strata":
+        if args.strata_url:
+            s_url = args.strata_url
+            m_name = args.model if args.model != "default" else "auto"
+        else:
+            st = detect_local_strata(timeout_s=0.6)
+            s_url = st["base_url"]
+            m_name = (args.model if args.model != "default" else (st["models"][0] if st["models"] else "auto"))
+        backend = StrataBackend(base_url=s_url, model=m_name, api_key=args.api_key)
+        label = f"Strata 3階層MoE ({m_name} @ {s_url})"
+        active_id = "strata-live"
     elif args.backend == "native":
         backend, label = instantiate_model_by_id("aether-native-1.7b", Path.cwd().resolve())
         active_id = "aether-native-1.7b"

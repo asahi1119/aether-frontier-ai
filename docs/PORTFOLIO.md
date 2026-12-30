@@ -4,7 +4,7 @@
 
 - **Web ポートフォリオ（GitHub Pages 対応）**: [docs/index.html](index.html)
 - **リポジトリトップ**: [README.md](../README.md)
-- **自動テスト**: `uv run pytest -v`（全 91 件 PASS・孤立コアモジュール 0 件）
+- **自動テスト**: `uv run pytest -v`（全 93 件 PASS・孤立コアモジュール 0 件）
 
 ---
 
@@ -67,9 +67,10 @@
 
 ---
 
-### 成果 ⑤：Sparse MoE 三重直交 `Expert-OrthoSlot` & 3 階層記憶 Web アプリ統合
-- **Sparse MoE 継続学習**: 256 エキスパート級（`Qwen4-35B-A3B` 等）向けに **「OOD 休眠エキスパート選択 × 活性 Null-Space × スパース 3 値スロット」** の三重直交マネージャを実装（[expert_orthoslot.py](../src/mini_llm/frontier/expert_orthoslot.py)）。16-expert Top-2 MoE (8R, 3-seed) で更新わずか **12.5%** のまま R1 忘却 **3.6 倍削減**、OOD ドリフト **2.4 倍削減（最良）**。
-- **プロダクト統合（`mini-llm-app` v3.0）**: Python 標準ライブラリのみで動作する HTTP + SSE サーバー（[server.py](../src/mini_llm/frontier/server.py)）とブラウザ UI（[index.html](../src/mini_llm/frontier/web/index.html)）に、**`AetherNativeBackend`**（`.aether1b` L3 カートリッジ自動ホットスワップ × `PulseKV v2` 14.2× 長文圧縮）、`UniversalAgent` への L3 学習済み記憶の自動想起注入、`--backend auto` ゼロクラッシュ自動起動、Spatial PHOTON v2 4K 質問の会話履歴自動保存を完全統合。
+### 成果 ⑤：新発明④ `Strata-OrthoSlot` & Strata 3階層連携 / Web アプリ統合
+- **`Strata-OrthoSlot`（Hot-Expert 動的 VRAM キャッシュ × 三重直交ゼロ忘却継続学習）**: 64〜256 エキスパート級 MoE 向けに、単一の OOD 発火率シグナルで **「Hot-Core の VRAM 永久ピン留め（高速化＆保護）」** と **「RAM 側休眠エキスパートへの 0% 衝突 L3 焼き込み」** を同時最適化（[expert_orthoslot.py](../src/mini_llm/frontier/expert_orthoslot.py)）。RTX 4070 実測（64-Exp・1GB/層・VRAM 上限 8/64 = **87.5% 削減**）で LRU スラッシングを突破し **ヒット率 `31.4% → 44.2%`・PCIe 転送 1.79× 削減・1.50× 高速化**、同時に 8R Zero-Replay 継続学習で **R1 忘却 114.2× 削減・OOD ドリフト 81.0× 削減** を実証。
+- **Strata 3階層エンジン連携（[strata_backend.py](../src/mini_llm/frontier/strata_backend.py)）**: `Niko1221/Strata` の OpenAI 互換 API を自動検出・SSE ストリーミング接続し、`mini-llm-app` の UI・CLI（`--backend strata`）から L1/L3 記憶・4K 狙撃・Python 検算司令塔と融合利用可能。
+- **プロダクト統合（`mini-llm-app` v3.0）**: Python 標準ライブラリのみで動作する HTTP + SSE サーバー（[server.py](../src/mini_llm/frontier/server.py)）とブラウザ UI（[index.html](../src/mini_llm/frontier/web/index.html)）に、**`AetherNativeBackend`**（`.aether1b` L3 カートリッジ自動ホットスワップ × `PulseKV v2` 14.2× 長文圧縮）、`StrataBackend`、`UniversalAgent` への L3 学習済み記憶の自動想起注入、`--backend auto` ゼロクラッシュ自動起動、Spatial PHOTON v2 4K 質問の会話履歴自動保存を完全統合。
 
 ---
 
@@ -79,5 +80,5 @@
 |---|---|
 | 言語・基盤 | Python 3.12, PyTorch 2.11 (CUDA 12.8), NumPy, Pillow |
 | LLM / VLM 研究 | Transformers (`Qwen3-1.7B`, `Qwen3.5-4B`, `Qwen4-35B-A3B`), GQA, RoPE, SwiGLU, Walsh-Hadamard 4-bit KV, Meta-TTT / Titans, RLVR |
-| アプリ・テスト | Python `ThreadingHTTPServer` + SSE, Vanilla HTML/CSS/JS, `pytest` (91/91 PASS), LaTeX (arXiv 形式) |
+| アプリ・テスト | Python `ThreadingHTTPServer` + SSE, Vanilla HTML/CSS/JS, `pytest` (93/93 PASS), LaTeX (arXiv 形式) |
 | 計算環境 | ローカル NVIDIA GeForce RTX 4070 (12GB VRAM) 1 枚 |

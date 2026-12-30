@@ -237,6 +237,20 @@
           </div>
         </div>
       </div>
+
+      <div>
+        <div class="sb-section-title">
+          <span>Strata 3階層連携（MoEエンジン）</span>
+          <button class="icon-btn" onclick="refreshStrata()" title="Strata 稼働状態を再確認">🔄</button>
+        </div>
+        <div class="doc-box">
+          <div id="strataStatus" style="color:var(--muted);font-size:11.5px">状態確認中...</div>
+          <div style="display:flex;gap:6px;margin-top:6px">
+            <input id="strataUrlInput" value="http://127.0.0.1:8080/v1" placeholder="http://127.0.0.1:8080/v1" style="flex:1;padding:5px 7px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:11.5px" />
+            <button class="btn" onclick="connectStrata()">⚡ 接続</button>
+          </div>
+        </div>
+      </div>
     </div>
   </aside>
 
@@ -944,8 +958,44 @@ async function runSpatialPhotonAsk() {
   }
 }
 
+async function refreshStrata() {
+  const el = document.getElementById("strataStatus");
+  if (!el) return;
+  try {
+    const d = await fetch("/api/strata/status").then(r => r.json());
+    if (d.online) {
+      el.innerHTML = `🟢 <b>稼働中</b> (${esc(d.base_url)} · ${d.latency_ms}ms)<br>モデル: ${esc((d.models||[]).join(", ") || "auto")}`;
+      const inp = document.getElementById("strataUrlInput");
+      if (inp) inp.value = d.base_url;
+    } else {
+      el.innerHTML = `⚪ 未起動 (RAM ${d.ram_gb}GB: ${esc(d.recommended_tier)})`;
+    }
+  } catch (e) {
+    el.textContent = "⚪ 未接続";
+  }
+}
+
+async function connectStrata() {
+  const el = document.getElementById("strataStatus");
+  const url = (document.getElementById("strataUrlInput")?.value || "").trim();
+  if (!url) return;
+  el.textContent = "⏳ Strata へ接続中...";
+  try {
+    const res = await fetch("/api/strata/connect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ base_url: url, model: "auto" }),
+    }).then(r => r.json());
+    if (!res.ok) throw new Error(res.error || "failed");
+    el.innerHTML = `⚡ 接続完了: <b>${esc(res.model)}</b>`;
+    await refreshStatus();
+  } catch (err) {
+    el.textContent = "❌ " + err.message;
+  }
+}
+
 (async function init() {
-  await Promise.all([refreshStatus(), refreshModels(), refreshConversations(), refreshMemories(), refreshPlaybook(), refreshContinual()]);
+  await Promise.all([refreshStatus(), refreshModels(), refreshConversations(), refreshMemories(), refreshPlaybook(), refreshContinual(), refreshStrata()]);
   renderChat();
 })();
 </script>
