@@ -573,3 +573,71 @@ class QueryGuidedSpatialPhoton:
             rois.append(SpatialROI(x1=x1, y1=y1, x2=x2, y2=y2, score=1.0, visual_tokens=n_tok))
         return crops, rois, total_tok
 
+    def answer_with_qwen35(
+        self,
+        image: Image.Image,
+        question: str,
+        *,
+        model_id: str = "Qwen/Qwen3.5-4B",
+        max_cells: int = 2,
+        max_new_tokens: int = 64,
+        unload_after: bool = True,
+    ) -> dict[str, Any]:
+        """既存 Qwen3.5-4B VLM（再学習ゼロ）を使って Scout→Sniper 2 段階で 4K 画像の質問へ回答する."""
+        import gc
+
+        from transformers import AutoModelForImageTextToText, AutoTokenizer
+
+        t0 = time.perf_counter()
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        model = AutoModelForImageTextToText.from_pretrained(
+            model_id, dtype=torch.bfloat16, device_map="cuda", use_kernels=False
+        )
+        model.eval()
+        try:
+            scout_img, _ = self.build_scout_image(image)
+            scout_prompt = self.build_scout_prompt(question, max_cells=max_cells)
+            inp1 = build_qwen35_vlm_inputs(tokenizer, [scout_img], scout_prompt, device=model.device)
+            inp1["pixel_values"] = inp1["pixel_values"].to(dtype=model.dtype)
+            scout_tok = int(inp1["mm_token_type_ids"].sum().item())
+            with torch.no_grad():
+                out1 = model.generate(**inp1, max_new_tokens=12, do_sample=False, pad_token_id=tokenizer.eos_token_id)
+            scout_raw = tokenizer.decode(out1[0, inp1["input_ids"].shape[1] :], skip_special_tokens=True).strip()
+            picked_cells = self.parse_scout_cells(scout_raw, max_cells=max_cells)
+            del inp1, out1
+            torch.cuda.empty_cache()
+
+            crops, rois, _ = self.crop_sniper_cells(image, picked_cells)
+            labels = [f"Zoomed region {cid}" for cid in picked_cells]
+            inp2 = build_qwen35_vlm_inputs(tokenizer, crops, question, image_labels=labels, device=model.device)
+            inp2["pixel_values"] = inp2["pixel_values"].to(dtype=model.dtype)
+            sniper_tok = int(inp2["mm_token_type_ids"].sum().item())
+            with torch.no_grad():
+                out2 = model.generate(**inp2, max_new_tokens=max_new_tokens, do_sample=False, pad_token_id=tokenizer.eos_token_id)
+            answer = tokenizer.decode(out2[0, inp2["input_ids"].shape[1] :], skip_special_tokens=True).strip()
+            del inp2, out2
+
+            naive_tok = count_visual_tokens(image.width, image.height)
+            tot_tok = scout_tok + sniper_tok
+            return {
+                "ok": True,
+                "model_id": model_id,
+                "answer": answer,
+                "picked_cells": picked_cells,
+                "scout_raw": scout_raw,
+                "scout_tokens": scout_tok,
+                "sniper_tokens": sniper_tok,
+                "total_visual_tokens": tot_tok,
+                "naive_visual_tokens": naive_tok,
+                "token_reduction_ratio": round(float(naive_tok) / max(1.0, float(tot_tok)), 2),
+                "rois": [r.to_dict() for r in rois],
+                "elapsed_s": round(time.perf_counter() - t0, 2),
+            }
+        finally:
+            if unload_after:
+                del model
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+

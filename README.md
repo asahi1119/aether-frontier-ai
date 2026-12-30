@@ -11,7 +11,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white" alt="Python 3.12+">
   <img src="https://img.shields.io/badge/PyTorch-2.6+%20CUDA-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
-  <img src="https://img.shields.io/badge/Tests-46%20Passed-2EA043" alt="46 Passed">
+  <img src="https://img.shields.io/badge/Tests-48%20Passed-2EA043" alt="48 Passed">
   <img src="https://img.shields.io/badge/Hardware-RTX%204070%2012GB-76B900?logo=nvidia&logoColor=white" alt="RTX 4070">
   <img src="https://img.shields.io/badge/Portfolio-docs%2Findex.html-6366F1" alt="Portfolio">
 </p>
@@ -87,14 +87,14 @@ uv run mini-llm-app --host 0.0.0.0 --port 7860
 ```
 
 主なエンドポイント:
-- `GET /api/continual/status` / `POST /api/continual/queue` — L3 `S²-OrthoSlot` セッション状態＆ワンクリック学習予約
-- `POST /api/vision/spatial-photon` / `POST /api/vision/spatial-photon-v2` — 再学習なし 4K 視覚圧縮＆質問誘導 Scout-and-Sniper 計画
-- `GET /api/photon/extensions` — 階層デコーダ・`PHOTON-Pulse`・Spatial PHOTON 稼働状況
+- `GET /api/continual/status` / `POST /api/continual/queue` / `POST /api/continual/train` — L3 `S²-AdaptiveOrthoSlot` セッション監視・予約・**1 クリック実学習＆`.aether1b` カートリッジ自動出力**
+- `POST /api/vision/spatial-photon` / `POST /api/vision/spatial-photon-v2` / `POST /api/vision/ask` — 再学習なし 4K 視覚圧縮＆**Scout-and-Sniper ライブ 4K 画像質問（Qwen3.5-4B）**
+- `GET /api/photon/extensions` / `POST /api/switch-model`（`mini-photon-pulse` 対応） — 自作 `PHOTON-Pulse v2` 脳のライブ切替対話・稼働状況確認
 
 ### 3. 独自研究・新発明の再現実験コマンド
 
 ```powershell
-# 全 46 件の単体・統合テストを実行（CPU のみでも約 25 秒で完走）
+# 全 48 件の単体・統合テストを実行（CPU のみでも約 25 秒で完走）
 uv run pytest -v
 
 # 1. PHOTON-Pulse（新発明①）vs 本家固定 PHOTON vs Flat Transformer

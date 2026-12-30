@@ -35,10 +35,12 @@ from mini_llm.frontier.backends import (
     MiniLLMBackend,
     OpenAICompatBackend,
     PhotonBackend,
+    PhotonPulseBackend,
     detect_local_photon_assets,
 )
 from mini_llm.frontier.cartridge import CartridgeRegistry, ContinualOrthoSlotSession
 from mini_llm.frontier.council import CouncilBackend, detect_local_27b_gguf, detect_local_35b_moe_gguf
+from mini_llm.frontier.l3_worker import run_continual_queue_training
 from mini_llm.frontier.memory import ConversationStore, MemoryStore
 from mini_llm.frontier.playbook import SelfEvolvingPlaybook
 from mini_llm.frontier.sandbox import run_python_sandbox
@@ -189,6 +191,20 @@ def list_available_models(base_dir: Path | None = None) -> list[dict]:
             }
         )
 
+    mini_pulse = ckpt / "photon_pulse_ja" / "latest.pt"
+    if mini_pulse.is_file():
+        models.append(
+            {
+                "id": "mini-photon-pulse",
+                "label": "⚡ 自作 PHOTON-Pulse 脳 (動的マルチ解像度 + S²-Titans + WHT q4_0)",
+                "backend": "photon-pulse",
+                "quant": "q4_0",
+                "dflash2": False,
+                "size_gib": round(mini_pulse.stat().st_size / (1024**3), 3),
+                "has_lora": False,
+            }
+        )
+
     mini_ja = ckpt / "mini_meta_s2_titans_ja" / "latest.pt"
     if mini_ja.is_file():
         models.append(
@@ -266,6 +282,9 @@ def instantiate_model_by_id(model_id: str, base_dir: Path | None = None) -> tupl
         assets = detect_local_photon_assets()
         pb = Path(assets["photon_bundle"]) if assets.get("photon_bundle") else Path("PHOTON")
         return PhotonBackend(context=16384, exact_tokens=4096, kv_type="q4_0", device="cuda"), f"{pb.name} (PHOTON q4_0)"
+    if model_id == "mini-photon-pulse":
+        p = ckpt / "photon_pulse_ja" / "latest.pt"
+        return PhotonPulseBackend(checkpoint=str(p), kv_type="q4_0"), "PHOTON-Pulse + S²-Titans (自作動的マルチ解像度脳)"
     if model_id == "mini-meta-s2-ja":
         p = ckpt / "mini_meta_s2_titans_ja" / "latest.pt"
         return MiniLLMBackend(checkpoint=str(p), kv_type="q4_0"), "MiniLLM Meta-S²-Titans v2 (自作15.25M · PHOTON q4_0)"
@@ -715,6 +734,79 @@ def make_handler(state: AppState):
                     self._send_json(out_payload)
                 except Exception as exc:
                     self._send_json({"error": f"Spatial PHOTON v2 エラー: {exc}"}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/vision/ask":
+                from PIL import Image
+
+                img_b64 = str(data.get("image_base64", "")).strip()
+                img_path_str = str(data.get("image_path", "")).strip()
+                question = str(data.get("question", "")).strip()
+                dry_run = bool(data.get("dry_run", False))
+                max_cells = max(1, min(3, int(data.get("max_cells", 2))))
+                if not question:
+                    self._send_json({"error": "question は必須です"}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    if img_b64:
+                        raw_b64 = img_b64.split(",", 1)[1] if "," in img_b64 else img_b64
+                        img = Image.open(io.BytesIO(base64.b64decode(raw_b64))).convert("RGB")
+                    elif img_path_str:
+                        p = Path(img_path_str)
+                        if not p.is_absolute():
+                            p = (state.workspace_root / p).resolve()
+                        if not p.is_file():
+                            self._send_json({"error": f"画像ファイルが見つかりません: {p}"}, HTTPStatus.NOT_FOUND)
+                            return
+                        img = Image.open(p).convert("RGB")
+                    else:
+                        self._send_json({"error": "image_base64 または image_path が必要です"}, HTTPStatus.BAD_REQUEST)
+                        return
+
+                    v2 = QueryGuidedSpatialPhoton(grid_rows=3, grid_cols=4, scout_max_tokens=224, sniper_max_tokens_each=288)
+                    if dry_run:
+                        scout_img, scout_tok = v2.build_scout_image(img)
+                        picked = v2.parse_scout_cells(str(data.get("cells_hint", "B3")), max_cells=max_cells)
+                        _, rois, sniper_tok = v2.crop_sniper_cells(img, picked)
+                        self._send_json(
+                            {
+                                "ok": True,
+                                "dry_run": True,
+                                "question": question,
+                                "picked_cells": picked,
+                                "scout_tokens": scout_tok,
+                                "sniper_tokens": sniper_tok,
+                                "total_visual_tokens": scout_tok + sniper_tok,
+                                "rois": [r.to_dict() for r in rois],
+                            }
+                        )
+                        return
+
+                    with state.infer_lock:
+                        res = v2.answer_with_qwen35(img, question, max_cells=max_cells, unload_after=True)
+                    self._send_json(res)
+                except Exception as exc:
+                    self._send_json({"error": f"Spatial PHOTON v2 質問エラー: {exc}"}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/continual/train":
+                mode = str(data.get("mode", "fast_session")).strip() or "fast_session"
+                if mode not in ("fast_session", "hf_1.7b"):
+                    self._send_json({"error": f"不正な mode です: {mode}"}, HTTPStatus.BAD_REQUEST)
+                    return
+                label = str(data.get("label", "")).strip() or None
+                try:
+                    with state.infer_lock:
+                        res = run_continual_queue_training(
+                            state.workspace_root,
+                            mode=mode,
+                            round_label=label,
+                        )
+                        state.cartridge_registry.refresh()
+                    status_code = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
+                    self._send_json(res, status_code)
+                except Exception as exc:
+                    self._send_json({"error": f"L3 学習エラー: {exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
 
             if path == "/api/continual/queue":

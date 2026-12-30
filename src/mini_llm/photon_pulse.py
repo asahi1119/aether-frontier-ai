@@ -223,6 +223,64 @@ def compute_hard_boundaries(
     return all_ends
 
 
+class SlidingLocalBlock(nn.Module):
+    """帯幅 W の連続スライディング因果窓アテンションを持つ軽量ローカルブロック（文長非依存 O(T*W)）."""
+
+    def __init__(self, config: ModelConfig, window_size: int) -> None:
+        super().__init__()
+        self.window_size = window_size
+        self.n_heads = config.n_heads
+        self.n_kv_heads = config.n_kv_heads or config.n_heads
+        self.n_rep = self.n_heads // self.n_kv_heads
+        self.head_dim = config.d_model // self.n_heads
+        self.dropout = config.dropout
+
+        self.attn_norm = RMSNorm(config.d_model)
+        self.q_proj = nn.Linear(config.d_model, self.n_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(config.d_model, self.n_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(config.d_model, self.n_kv_heads * self.head_dim, bias=False)
+        self.out_proj = nn.Linear(config.d_model, config.d_model, bias=False)
+        self.q_norm = RMSNorm(self.head_dim) if config.use_qk_norm else None
+        self.k_norm = RMSNorm(self.head_dim) if config.use_qk_norm else None
+        self.resid_dropout = nn.Dropout(config.dropout)
+        self.ffn_norm = RMSNorm(config.d_model)
+        self.ffn = SwiGLU(config)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
+        pos_offset: int = 0,
+    ) -> torch.Tensor:
+        from mini_llm.model import apply_rope, repeat_kv
+
+        bsz, seq_len, d_model = x.shape
+        h = self.attn_norm(x)
+        q = self.q_proj(h).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(h).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(h).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        if self.q_norm is not None and self.k_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+        q = apply_rope(q, rope_cos, rope_sin, pos_offset=pos_offset)
+        k = apply_rope(k, rope_cos, rope_sin, pos_offset=pos_offset)
+        k_exp = repeat_kv(k, self.n_rep)
+        v_exp = repeat_kv(v, self.n_rep)
+
+        # 帯幅 W の厳密因果スライディング窓マスク: 0 <= q_pos - k_pos < W
+        pos = torch.arange(seq_len, device=x.device)
+        diff = pos.unsqueeze(1) - pos.unsqueeze(0)  # [T, T]
+        mask = (diff >= 0) & (diff < self.window_size)
+        out = F.scaled_dot_product_attention(
+            q, k_exp, v_exp, attn_mask=mask, dropout_p=self.dropout if self.training else 0.0, is_causal=False
+        )
+        out = out.transpose(1, 2).contiguous().view(bsz, seq_len, d_model)
+        x = x + self.resid_dropout(self.out_proj(out))
+        x = x + self.ffn(self.ffn_norm(x))
+        return x
+
+
 class PulseBankCrossAttention(nn.Module):
     """下位ローカル層が確定済み上位パルス記憶バンク Z_{<=g_idx} (長さ K << T) へ直接アクセスする軽量 Cross-Attention.
 
@@ -248,20 +306,20 @@ class PulseBankCrossAttention(nn.Module):
         z_bank: torch.Tensor,
         valid_bank_lens: torch.Tensor,
     ) -> torch.Tensor:
-        """local_x: [N_seg, L, D], z_bank: [N_seg, K_max, D], valid_bank_lens: [N_seg] (1..K_max)."""
-        n_seg, q_len, d_model = local_x.shape
+        """local_x: [B, T, D], z_bank: [B, K_max, D], valid_bank_lens: [B, T] (各時刻 t の参照可能パルス数 1..K_max)."""
+        bsz, q_len, d_model = local_x.shape
         k_len = z_bank.size(1)
-        q = self.q_proj(self.q_norm(local_x)).view(n_seg, q_len, self.n_heads, self.head_dim).transpose(1, 2)
-        k = self.k_proj(self.kv_norm(z_bank)).view(n_seg, k_len, self.n_heads, self.head_dim).transpose(1, 2)
-        v = self.v_proj(self.kv_norm(z_bank)).view(n_seg, k_len, self.n_heads, self.head_dim).transpose(1, 2)
+        q = self.q_proj(self.q_norm(local_x)).view(bsz, q_len, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(self.kv_norm(z_bank)).view(bsz, k_len, self.n_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(self.kv_norm(z_bank)).view(bsz, k_len, self.n_heads, self.head_dim).transpose(1, 2)
 
-        # 厳密因果マスク: 各セグメントは 0 .. (valid_bank_lens - 1) の確定済み過去パルスのみ参照可能
-        k_pos = torch.arange(k_len, device=local_x.device).unsqueeze(0)  # [1, K_max]
-        mask = (k_pos < valid_bank_lens.unsqueeze(1)).unsqueeze(1).unsqueeze(2)  # [N_seg, 1, 1, K_max]
+        # 厳密因果マスク: 各時刻 t は 0 .. (valid_bank_lens[b, t] - 1) の確定済み過去パルスのみ参照可能
+        k_pos = torch.arange(k_len, device=local_x.device).view(1, 1, 1, k_len)
+        mask = k_pos < valid_bank_lens.view(bsz, 1, q_len, 1)  # [B, 1, T, K_max]
         out = F.scaled_dot_product_attention(
             q, k, v, attn_mask=mask, dropout_p=self.dropout if self.training else 0.0, is_causal=False
         )
-        out = out.transpose(1, 2).contiguous().view(n_seg, q_len, d_model)
+        out = out.transpose(1, 2).contiguous().view(bsz, q_len, d_model)
         return self.out_proj(out)
 
 
@@ -286,11 +344,13 @@ class PhotonPulseMiniLLM(nn.Module):
         self.global_blocks = nn.ModuleList([TransformerBlock(global_cfg) for _ in range(config.n_global_layers)])
         self.global_norm = RMSNorm(config.d_model)
 
-        # 3. Top-Down Segment-Bounded Local Decoder + Pulse Bank Cross-Readout
+        # 3. Top-Down Sliding-Window Local Decoder + Pulse Bank Cross-Readout
+        #    セグメント境界で直前トークンの局所文脈が途切れない連続帯幅 W=max_chunk_size 因果窓！
         local_cfg = config.to_local_block_config()
-        self.local_pos_emb = nn.Parameter(torch.randn(1, config.max_chunk_size, config.d_model) * 0.02)
         self.local_context_gate = nn.Linear(config.d_model * 2, config.d_model, bias=False)
-        self.local_blocks = nn.ModuleList([BoundedLocalBlock(local_cfg) for _ in range(config.n_local_layers)])
+        self.local_blocks = nn.ModuleList(
+            [SlidingLocalBlock(local_cfg, window_size=config.max_chunk_size) for _ in range(config.n_local_layers)]
+        )
         self.pulse_cross_attn = PulseBankCrossAttention(config.d_model, config.n_heads, dropout=config.dropout)
         self.final_norm = RMSNorm(config.d_model)
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
@@ -300,7 +360,7 @@ class PhotonPulseMiniLLM(nn.Module):
 
         head_dim = config.d_model // config.n_heads
         g_cos, g_sin = precompute_rope_cache(config.max_global_slots, head_dim, config.rope_theta)
-        l_cos, l_sin = precompute_rope_cache(config.max_chunk_size + 2, head_dim, config.rope_theta)
+        l_cos, l_sin = precompute_rope_cache(config.context_length + 4, head_dim, config.rope_theta)
         self.register_buffer("global_rope_cos", g_cos, persistent=False)
         self.register_buffer("global_rope_sin", g_sin, persistent=False)
         self.register_buffer("local_rope_cos", l_cos, persistent=False)
@@ -382,7 +442,7 @@ class PhotonPulseMiniLLM(nn.Module):
             pulse_probs, max_chunk_size=self.max_chunk_size, threshold=self.config.pulse_threshold
         )
 
-        # バッチ内の全セグメントのインデックス表を CPU 上で一括構築し、GPU 演算は完全ベクトル化（10x+ 高速！）
+        # 各時刻 t が参照できる「確定済み過去パルス数 (1..max_k)」テーブルを構築（厳密因果！）
         c_max = self.max_chunk_size
         max_k = max(len(e) for e in all_ends) + 1  # +1 for coarse_bos
         comp_b: list[int] = []
@@ -390,12 +450,7 @@ class PhotonPulseMiniLLM(nn.Module):
         comp_end_t: list[int] = []
         comp_gather_idx: list[list[int]] = []
         comp_lens: list[int] = []
-
-        loc_b: list[int] = []
-        loc_g: list[int] = []
-        loc_gather_idx: list[list[int]] = []
-        loc_starts: list[int] = []
-        loc_lens: list[int] = []
+        g_idx_table = torch.zeros((bsz, seq_len), dtype=torch.long)
 
         total_pulses = 0
         for b in range(bsz):
@@ -411,31 +466,20 @@ class PhotonPulseMiniLLM(nn.Module):
                 comp_end_t.append(end_pos)
                 comp_gather_idx.append(idxs)
                 comp_lens.append(s_len)
-
-                loc_b.append(b)
-                loc_g.append(seg_i)
-                loc_gather_idx.append(idxs)
-                loc_starts.append(prev_start)
-                loc_lens.append(s_len)
+                g_idx_table[b, prev_start : end_pos + 1] = seg_i
                 prev_start = end_pos + 1
             if prev_start < seq_len:
-                s_len = seq_len - prev_start
-                idxs = [base_off + prev_start + min(j, s_len - 1) for j in range(c_max)]
-                loc_b.append(b)
-                loc_g.append(len(ends))
-                loc_gather_idx.append(idxs)
-                loc_starts.append(prev_start)
-                loc_lens.append(s_len)
+                g_idx_table[b, prev_start:seq_len] = len(ends)
 
         embs_flat = embs.reshape(bsz * seq_len, self.config.d_model)
         coarse_batch = torch.zeros(bsz, max_k, self.config.d_model, device=embs.device, dtype=embs.dtype)
         coarse_batch[:, 0, :] = self.coarse_bos.squeeze(0).squeeze(0)
 
         if comp_b:
-            cg_idx = torch.tensor(comp_gather_idx, dtype=torch.long, device=embs.device)  # [N_comp, C_max]
+            cg_idx = torch.tensor(comp_gather_idx, dtype=torch.long, device=embs.device)
             c_lens_t = torch.tensor(comp_lens, dtype=torch.long, device=embs.device)
-            c_embs = embs_flat[cg_idx]  # [N_comp, C_max, D]
-            c_vecs = self.compressor.compress_batch_padded(c_embs, c_lens_t)  # [N_comp, D]
+            c_embs = embs_flat[cg_idx]
+            c_vecs = self.compressor.compress_batch_padded(c_embs, c_lens_t)
             cb_t = torch.tensor(comp_b, dtype=torch.long, device=embs.device)
             ck_t = torch.tensor(comp_k, dtype=torch.long, device=embs.device)
             ce_t = torch.tensor(comp_end_t, dtype=torch.long, device=embs.device)
@@ -446,38 +490,16 @@ class PhotonPulseMiniLLM(nn.Module):
         # 2. Coarse Global Backbone（長さ max_k << T！）
         z_global = self._run_global(coarse_batch, kv_cache=None, memory_state=memory_state, update_memory=update_memory)
 
-        # 3. Top-Down Segment-Bounded Local Decoder（完全ベクトル化一括実行！）
-        lg_idx = torch.tensor(loc_gather_idx, dtype=torch.long, device=embs.device)  # [N_loc, C_max]
-        lb_t = torch.tensor(loc_b, dtype=torch.long, device=embs.device)
-        lg_t = torch.tensor(loc_g, dtype=torch.long, device=embs.device)
-        tok_stack = embs_flat[lg_idx]  # [N_loc, C_max, D]
-        z_stack = z_global[lb_t, lg_t].unsqueeze(1).expand(-1, c_max, -1)  # [N_loc, C_max, D]
-        local_in = self.local_context_gate(torch.cat((tok_stack, z_stack), dim=-1)) + self.local_pos_emb[:, :c_max, :]
-        # ローカル自己注意 -> 確定済みパルス記憶バンク Z_{0..g_idx} への厳密因果 Cross-Readout！
-        local_in = self.local_blocks[0](local_in, self.local_rope_cos, self.local_rope_sin)
-        seg_z_bank = z_global[lb_t]  # [N_loc, K_max, D]
-        local_in = local_in + self.pulse_cross_attn(local_in, seg_z_bank, lg_t + 1)
+        # 3. Top-Down Sliding-Window Local Decoder + Pulse Bank Cross-Readout（[B, T, D] 完全並列！）
+        g_idx_dev = g_idx_table.to(device=embs.device)
+        b_arange = torch.arange(bsz, device=embs.device).unsqueeze(1).expand(bsz, seq_len)
+        z_per_tok = z_global[b_arange, g_idx_dev]  # [B, T, D]
+        local_in = self.local_context_gate(torch.cat((embs, z_per_tok), dim=-1))
+        local_in = self.local_blocks[0](local_in, self.local_rope_cos, self.local_rope_sin, pos_offset=0)
+        local_in = local_in + self.pulse_cross_attn(local_in, z_global, g_idx_dev + 1)
         for blk in self.local_blocks[1:]:
-            local_in = blk(local_in, self.local_rope_cos, self.local_rope_sin)
-        local_out = self.final_norm(local_in)  # [N_loc, C_max, D]
-
-        # 全トークンを 1 回のインデックス代入で [B, T, D] へ復元
-        out_src_seg: list[int] = []
-        out_src_pos: list[int] = []
-        out_dst_flat: list[int] = []
-        for seg_idx, (b, st, sl) in enumerate(zip(loc_b, loc_starts, loc_lens)):
-            base_off = b * seq_len + st
-            for j in range(sl):
-                out_src_seg.append(seg_idx)
-                out_src_pos.append(j)
-                out_dst_flat.append(base_off + j)
-        hidden_flat = torch.empty(bsz * seq_len, self.config.d_model, device=embs.device, dtype=local_out.dtype)
-        s_seg_t = torch.tensor(out_src_seg, dtype=torch.long, device=embs.device)
-        s_pos_t = torch.tensor(out_src_pos, dtype=torch.long, device=embs.device)
-        d_flat_t = torch.tensor(out_dst_flat, dtype=torch.long, device=embs.device)
-        hidden_flat[d_flat_t] = local_out[s_seg_t, s_pos_t]
-        hidden = hidden_flat.view(bsz, seq_len, self.config.d_model)
-
+            local_in = blk(local_in, self.local_rope_cos, self.local_rope_sin, pos_offset=0)
+        hidden = self.final_norm(local_in)
         logits = self.lm_head(hidden)
 
         loss = None
@@ -564,41 +586,47 @@ class PhotonPulseMiniLLM(nn.Module):
             seq_len = input_ids.size(1)
 
             coarse_list = [self.coarse_bos.squeeze(0).squeeze(0)]
+            g_idx_hist: list[int] = []
             prev_start = 0
             run_len = 0
-            # forward() と完全一致させるため t=0..seq_len-2 を確定判定し、
-            # 末尾 t=seq_len-1 の発火判定は次トークン生成直後に評価する
+            cur_g = 0
             for t in range(seq_len - 1):
+                g_idx_hist.append(cur_g)
                 run_len += 1
                 if run_len >= c_max or probs_all[t] >= thresh:
                     coarse_list.append(self.compressor.compress_segment(embs_all[0, prev_start : t + 1, :]))
                     prev_start = t + 1
                     run_len = 0
+                    cur_g += 1
+            g_idx_hist.append(cur_g)
 
             coarse_in = torch.stack(coarse_list, dim=0).unsqueeze(0)  # [1, K_pre, D]
             z_all = self._run_global(coarse_in, kv_cache=global_cache, memory_state=mem_state, update_memory=True)
             global_calls += 1
-            z_bank = z_all  # [1, K_cur, D] — 確定済み上位パルス記憶バンク（長さ K << T）
-            cur_z = z_all[:, -1:, :]  # [1, 1, D]
+            z_bank = z_all  # [1, K_cur, D]
 
-            # 現セグメントのトークン埋め込みと、直近 3 トークンの因果 Conv 窓を保持
+            # ローカル受容野 (n_local_layers * (W - 1) + 1) 分のリング窓だけ保持（定数 O(1) メモリ＆厳密一致！）
+            receptive_len = self.config.n_local_layers * (c_max - 1) + 1
+            win_start = max(0, seq_len - receptive_len)
+            win_embs = embs_all[:, win_start:, :]  # [1, <=R, D]
+            win_g_idx = g_idx_hist[win_start:]     # list[int]
+            win_pos_offset = win_start
+
             cur_seg_embs = embs_all[0, prev_start:, :]  # [L_cur, D]
             conv_window = embs_all[:, max(0, seq_len - 3) :, :]  # [1, <=3, D]
             last_prob = probs_all[-1]
 
             # --- Dynamic Pulse RecGen Loop ---
             for _ in range(max_new_tokens):
-                l_len = cur_seg_embs.size(0)
-                tok_pad = torch.zeros(1, c_max, self.config.d_model, device=input_ids.device, dtype=embs_all.dtype)
-                tok_pad[0, :l_len] = cur_seg_embs
-                z_rep = cur_z.expand(1, c_max, -1)
-                loc = self.local_context_gate(torch.cat((tok_pad, z_rep), dim=-1)) + self.local_pos_emb[:, :c_max, :]
-                loc = self.local_blocks[0](loc, self.local_rope_cos, self.local_rope_sin)
-                valid_k = torch.tensor([z_bank.size(1)], dtype=torch.long, device=input_ids.device)
-                loc = loc + self.pulse_cross_attn(loc, z_bank, valid_k)
+                w_len = win_embs.size(1)
+                g_t = torch.tensor([win_g_idx], dtype=torch.long, device=input_ids.device)
+                z_per_w = z_bank[0, g_t[0]].unsqueeze(0)  # [1, w_len, D]
+                loc = self.local_context_gate(torch.cat((win_embs, z_per_w), dim=-1))
+                loc = self.local_blocks[0](loc, self.local_rope_cos, self.local_rope_sin, pos_offset=win_pos_offset)
+                loc = loc + self.pulse_cross_attn(loc, z_bank, g_t + 1)
                 for blk in self.local_blocks[1:]:
-                    loc = blk(loc, self.local_rope_cos, self.local_rope_sin)
-                last_h = self.final_norm(loc[:, l_len - 1, :])
+                    loc = blk(loc, self.local_rope_cos, self.local_rope_sin, pos_offset=win_pos_offset)
+                last_h = self.final_norm(loc[:, -1, :])
                 next_logits = self.lm_head(last_h)
                 local_calls += 1
 
@@ -619,22 +647,31 @@ class PhotonPulseMiniLLM(nn.Module):
                 if eos_token_id is not None and tok_id == eos_token_id:
                     break
 
-                # 現セグメントの末尾トークン（さっきのステップ）が境界発火条件を満たすか判定！
+                next_emb = self.token_embedding(next_tok)  # [1, 1, D]
+
+                # 境界発火判定: 発火時のみ上位グローバル層＋KV を 1 ステップ進める
                 if cur_seg_embs.size(0) >= c_max or last_prob >= thresh:
                     coarse_step = self.compressor.compress_segment(cur_seg_embs).unsqueeze(0).unsqueeze(0)
                     if global_cache.seq_len < self.config.max_global_slots:
-                        cur_z = self._run_global(
+                        new_z = self._run_global(
                             coarse_step, kv_cache=global_cache, memory_state=mem_state, update_memory=False
                         )
-                        z_bank = torch.cat((z_bank, cur_z), dim=1)
+                        z_bank = torch.cat((z_bank, new_z), dim=1)
+                        cur_g = z_bank.size(1) - 1
                         global_calls += 1
-                    next_emb = self.token_embedding(next_tok)  # [1, 1, D]
                     cur_seg_embs = next_emb.squeeze(0)
                 else:
-                    next_emb = self.token_embedding(next_tok)  # [1, 1, D]
                     cur_seg_embs = torch.cat((cur_seg_embs, next_emb.squeeze(0)), dim=0)
 
-                # 新トークンの境界確率を厳密因果 Conv（直近最大 3 トークン）で計算
+                # スライディングローカル窓を 1 ステップ前進
+                win_embs = torch.cat((win_embs, next_emb), dim=1)
+                win_g_idx.append(cur_g)
+                if win_embs.size(1) > receptive_len:
+                    win_embs = win_embs[:, -receptive_len:, :]
+                    win_g_idx = win_g_idx[-receptive_len:]
+                    win_pos_offset += 1
+
+                # 新トークンの境界確率を厳密因果 Conv で計算
                 conv_window = torch.cat((conv_window, next_emb), dim=1)
                 if conv_window.size(1) > 3:
                     conv_window = conv_window[:, -3:, :]

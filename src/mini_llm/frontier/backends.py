@@ -413,6 +413,68 @@ class MiniLLMBackend(LLMBackend):
         return GenerationResult(text=text, elapsed_s=time.perf_counter() - t0, tokens=len(new_ids))
 
 
+class PhotonPulseBackend(LLMBackend):
+    """新発明 PHOTON-Pulse（動的サプライズ境界 + パルス記憶バンク Cross-Readout + S²-Titans）用バックエンド."""
+
+    def __init__(
+        self,
+        checkpoint: str | Path = "checkpoints/photon_pulse_ja/latest.pt",
+        tokenizer: str | Path | None = None,
+        kv_type: str = "q4_0",
+        device: str = "auto",
+    ) -> None:
+        from mini_llm.photon_pulse import PhotonPulseConfig, PhotonPulseMiniLLM
+        from mini_llm.tokenizer import ByteBPETokenizer
+
+        self.device = resolve_device(device)
+        ckpt_path = Path(checkpoint)
+        payload = torch.load(ckpt_path, map_location=self.device, weights_only=False)
+        cfg = PhotonPulseConfig.from_dict(payload["config"])
+        self.model = PhotonPulseMiniLLM(cfg).to(self.device).eval()
+        self.model.load_state_dict(payload["model_state_dict"])
+
+        tok_path = Path(tokenizer) if tokenizer else Path(payload.get("tokenizer_path", ckpt_path.parent / "tokenizer.json"))
+        if not tok_path.is_file():
+            tok_path = ckpt_path.parent / "tokenizer.json"
+        self.tokenizer = ByteBPETokenizer.load(tok_path)
+        self.kv_config = KVCacheConfig(kv_type=kv_type, use_hadamard=True, sink_tokens=2)
+
+    def generate(
+        self,
+        messages: list[dict[str, str]],
+        max_tokens: int = 192,
+        temperature: float = 0.7,
+        top_p: float = 0.9,
+        seed: int = 42,
+        enable_thinking: bool = False,
+        on_piece: Callable[[str], None] | None = None,
+    ) -> GenerationResult:
+        t0 = time.perf_counter()
+        torch.manual_seed(seed)
+        prompt = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages) + "\nassistant: "
+        ids = self.tokenizer.encode(prompt)
+        max_prompt = max(16, self.model.config.context_length - min(max_tokens, self.model.config.context_length // 2))
+        ids = ids[-max_prompt:]
+        inp = torch.tensor([ids], dtype=torch.long, device=self.device)
+
+        stats: dict = {}
+        out = self.model.generate_pulse_recgen(
+            inp,
+            max_new_tokens=max_tokens,
+            temperature=temperature,
+            top_k=40,
+            eos_token_id=self.tokenizer.eos_id,
+            kv_config=self.kv_config,
+            use_neural_memory=True,
+            return_stats=stats,
+        )
+        new_ids = out[0, len(ids) :].tolist()
+        text = self.tokenizer.decode(new_ids, skip_special_tokens=True)
+        if on_piece is not None and text:
+            on_piece(text)
+        return GenerationResult(text=text, elapsed_s=time.perf_counter() - t0, tokens=len(new_ids), raw=stats)
+
+
 class GraftedModelBackend(LLMBackend):
     """Qwen 分解＋冗長層切除＋自作 Titans 層外科移植で構築したオリジナル改造モデル用バックエンド."""
 

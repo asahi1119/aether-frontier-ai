@@ -206,7 +206,10 @@
       <div>
         <div class="sb-section-title">
           <span>L3 永続学習（S²-OrthoSlot）</span>
-          <button class="icon-btn" onclick="queueLastTurnToL3()" title="直前の会話を L3 記憶キューへ追加">＋直前会話</button>
+          <div style="display:flex;gap:4px">
+            <button class="icon-btn" onclick="queueLastTurnToL3()" title="直前の会話を L3 記憶キューへ追加">＋直前</button>
+            <button class="icon-btn" onclick="runContinualTrain()" title="予約キューを S²-OrthoSlot セッションへ即時焼き込み">🧠 学習</button>
+          </div>
         </div>
         <div class="mem-box">
           <div id="continualStatus" style="color:var(--muted)">読込中...</div>
@@ -222,12 +225,16 @@
 
       <div>
         <div class="sb-section-title">
-          <span>Spatial PHOTON（再学習なし画像圧縮）</span>
+          <span>Spatial PHOTON v2（4K画像読解）</span>
         </div>
         <div class="doc-box">
-          <div id="spatialPhotonStatus" style="color:var(--muted);font-size:11.5px">4K/高解像度画像から重要領域を自動検出し視覚トークンを圧縮します</div>
-          <input type="file" id="spatialImgInput" accept="image/*" style="display:none" onchange="runSpatialPhotonCompress(this.files)" />
-          <button class="btn" style="width:100%;margin-top:8px" onclick="document.getElementById('spatialImgInput').click()">🖼 画像をSpatial PHOTON圧縮</button>
+          <div id="spatialPhotonStatus" style="color:var(--muted);font-size:11.5px">4K/高解像度画像から質問誘導で重要領域を狙撃拡大・回答します</div>
+          <input type="file" id="spatialImgInput" accept="image/*" style="display:none" onchange="onSpatialImgSelected(this.files)" />
+          <input id="spatialQuestion" placeholder="画像への質問（例: エラーコードは？）" style="width:100%;margin-top:6px;padding:6px 8px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:12px" />
+          <div style="display:flex;gap:6px;margin-top:6px">
+            <button class="btn" style="flex:1" onclick="document.getElementById('spatialImgInput').click()">🖼 画像選択</button>
+            <button class="btn btn-primary" style="flex:1" onclick="runSpatialPhotonAsk()">🎯 4K狙撃質問</button>
+          </div>
         </div>
       </div>
     </div>
@@ -865,13 +872,32 @@ window.addEventListener("drop", async e => {
   if (e.dataTransfer?.files?.length) await uploadFiles(e.dataTransfer.files);
 });
 
-async function runSpatialPhotonCompress(files) {
+let _spatialImageDataUrl = null;
+
+async function runContinualTrain() {
+  const box = document.getElementById("continualStatus");
+  box.textContent = "⏳ S²-AdaptiveOrthoSlot セッションへ焼き込み中...";
+  try {
+    const res = await fetch("/api/continual/train", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "fast_session" }),
+    }).then(r => r.json());
+    if (!res.ok) throw new Error(res.error || "failed");
+    box.innerHTML = `✅ Round ${res.round_count} 完了 (${res.processed}件統合 · 衝突率 ${res.collision_rate} · 占有率 ${(res.slot_occupancy*100).toFixed(1)}%)`;
+    setTimeout(refreshContinual, 1500);
+  } catch (err) {
+    box.textContent = "❌ " + err.message;
+  }
+}
+
+async function onSpatialImgSelected(files) {
   const file = files && files[0];
   if (!file) return;
   const box = document.getElementById("spatialPhotonStatus");
   box.textContent = "⏳ 粗スキャン・ROI検出中...";
   try {
-    const dataUrl = await new Promise((resolve, reject) => {
+    _spatialImageDataUrl = await new Promise((resolve, reject) => {
       const fr = new FileReader();
       fr.onload = () => resolve(fr.result);
       fr.onerror = reject;
@@ -880,11 +906,30 @@ async function runSpatialPhotonCompress(files) {
     const res = await fetch("/api/vision/spatial-photon", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ image_base64: dataUrl, max_rois: 3 }),
+      body: JSON.stringify({ image_base64: _spatialImageDataUrl, max_rois: 3 }),
     }).then(r => r.json());
     if (!res.ok) throw new Error(res.error || "failed");
     const p = res.plan;
-    box.innerHTML = `✅ ${p.orig_size[0]}×${p.orig_size[1]} → <strong>${p.total_visual_tokens} tok</strong> (元 ${p.naive_visual_tokens} / <strong>${p.token_reduction_ratio}×削減</strong>, FLOPs ${p.attention_flops_reduction}×↓, ROI ${p.num_rois}個, ${p.scan_ms}ms)`;
+    box.innerHTML = `✅ ${esc(file.name)} (${p.orig_size[0]}×${p.orig_size[1]}) → <strong>${p.total_visual_tokens} tok</strong> (<strong>${p.token_reduction_ratio}×削減</strong>, ROI ${p.num_rois}個)`;
+  } catch (err) {
+    box.textContent = "❌ エラー: " + err;
+  }
+}
+
+async function runSpatialPhotonAsk() {
+  const box = document.getElementById("spatialPhotonStatus");
+  const q = (document.getElementById("spatialQuestion")?.value || "").trim();
+  if (!_spatialImageDataUrl) { box.textContent = "先に画像を選択してください"; return; }
+  if (!q) { box.textContent = "質問を入力してください"; return; }
+  box.textContent = "⏳ Scout→Sniper 狙撃読解中 (Qwen3.5-4B)...";
+  try {
+    const res = await fetch("/api/vision/ask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ image_base64: _spatialImageDataUrl, question: q }),
+    }).then(r => r.json());
+    if (!res.ok) throw new Error(res.error || "failed");
+    box.innerHTML = `🎯 狙撃 [${esc((res.picked_cells||[]).join(","))}] (${res.total_visual_tokens}t · ${res.token_reduction_ratio}×削減)<br><strong>回答:</strong> ${esc(res.answer)}`;
   } catch (err) {
     box.textContent = "❌ エラー: " + err;
   }
