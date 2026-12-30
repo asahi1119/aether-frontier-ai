@@ -527,6 +527,7 @@ def make_handler(state: AppState):
                 pulse_ckpt = state.workspace_root / "checkpoints" / "Photon-Pulse-Invention" / "photon_pulse_latest.pt"
                 vlm_rep = state.workspace_root / "checkpoints" / "Spatial-PHOTON-VLM" / "spatial_photon_vlm_report.json"
                 vlm_v2_rep = state.workspace_root / "checkpoints" / "Spatial-PHOTON-v2-Invention" / "spatial_photon_v2_report.json"
+                pulse_kv_rep = state.workspace_root / "checkpoints" / "PulseKV-Invention" / "pulse_kv_showdown_report.json"
                 self._send_json(
                     {
                         "spatial_photon": {
@@ -538,6 +539,13 @@ def make_handler(state: AppState):
                             "enabled": True,
                             "mode": "query_guided_scout_sniper",
                             "report_ready": vlm_v2_rep.is_file(),
+                        },
+                        "pulse_kv": {
+                            "enabled": True,
+                            "zero_retrain": True,
+                            "flash_attn_compatible": True,
+                            "wht_q4_ready": True,
+                            "report_ready": pulse_kv_rep.is_file(),
                         },
                         "hierarchical_decoder": {
                             "enabled": True,

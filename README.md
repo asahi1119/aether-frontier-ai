@@ -11,7 +11,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white" alt="Python 3.12+">
   <img src="https://img.shields.io/badge/PyTorch-2.6+%20CUDA-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
-  <img src="https://img.shields.io/badge/Tests-48%20Passed-2EA043" alt="48 Passed">
+  <img src="https://img.shields.io/badge/Tests-51%20Passed-2EA043" alt="51 Passed">
   <img src="https://img.shields.io/badge/Hardware-RTX%204070%2012GB-76B900?logo=nvidia&logoColor=white" alt="RTX 4070">
   <img src="https://img.shields.io/badge/Portfolio-docs%2Findex.html-6366F1" alt="Portfolio">
 </p>
@@ -26,7 +26,8 @@
 - **ポートフォリオ（Markdown 詳報）**: [docs/PORTFOLIO.md](docs/PORTFOLIO.md)
 - **独自研究論文・技術レポート**:
   - [S²-OrthoSlot & Adaptive Spectral Gate（Zero-Replay 連続学習・自己進化 RLVR・MoE）](docs/paper_s2_orthoslot_continual.md) / [LaTeX 原稿](paper/main.tex)
-  - [Unified Adaptive-Resolution PHOTON（新発明 PHOTON-Pulse × Query-Guided Spatial PHOTON v2）](docs/invention_photon_pulse.md)
+  - [Unified Adaptive-Resolution PHOTON（新発明① PHOTON-Pulse × 新発明② Query-Guided Spatial PHOTON v2）](docs/invention_photon_pulse.md)
+  - [新発明③ PulseKV v2（既存 LLM 向け・再学習ゼロ・FlashAttention 互換 14.2× KV 圧縮）](docs/invention_pulse_kv.md)
   - [スペクトル対座標パラドックス（1-Bit / スパース 3 値 Fast Weights）](docs/paper_spectral_coordinate_paradox.md)
 
 ---
@@ -39,7 +40,8 @@
 | **2** | **ゼロ忘却・自己進化 RLVR ループ** | 外部教師データなしでコーディング能力を連続自己成長させると OOD 分布が劣化する問題 | ・3 ドメイン Python テスト自動検証のみで未見難問 **`4/12 → 7/12`（+75% 成長）**<br>・LoRA と同等の進化幅のまま既存 GK `28/30`・Code `6/6` 無傷、OOD KL **12.6× 削減（`0.00156` で飽和）** | [exp_self_evolving_rlvr_orthoslot.py](src/mini_llm/surgery/exp_self_evolving_rlvr_orthoslot.py) |
 | **3** | **`PHOTON-Pulse`（新発明①）**<br>動的サプライズ階層デコーダ × パルス記憶バンク × `S²-Titans` | 本家 PHOTON の「固定チャンク長 $C$ による重要情報の潰れ」と「単一 Top-Down 状態ボトルネック」 | ・**未見 500 問 MQAR 想起**: **`32.0%`**（本家固定 PHOTON `6.8%` の **4.7×**、標準 Transformer `12.8%` の **2.5×**）<br>・ラベルなし重要箇所選択性 **`412.5×`**、KV メモリ Flat 比 **5.0× 圧縮**（厳密因果＆RecGen 完全一致）<br>・垂直階層＋`S²-Titans` 融合で WHT `q4_0` KV **19.2× 圧縮**・速度 **2.34×**・Val PPL 最良化 | [photon_pulse.py](src/mini_llm/photon_pulse.py)<br>[photon_hierarchy.py](src/mini_llm/photon_hierarchy.py) |
 | **4** | **`Query-Guided Spatial PHOTON v2`（新発明②）**<br>再学習ゼロ・Scout-and-Sniper 4K 視覚高速化 | 4K 画像（8,160 視覚トークン）を既存 VLM に通すと激重、一方エッジ密度のみの v1 は全面密集画面で迷う問題 | ・**4K スクショ 6 問（Qwen3.5-4B BF16）**: 単純縮小 `0/6` → Spatial PHOTON **`6/6`（100%）**、ViT **22.3× 高速**（`3,622 → 162 ms`）<br>・**12 パネル超高密度 4K 6 問**: v1 `1/6` → **Query-Guided v2 `5/6`（Scout 狙撃 6/6 = 100%）**、トークン **16.8× 削減**・ViT **82 ms** | [spatial_photon.py](src/mini_llm/frontier/spatial_photon.py) |
-| **5** | **Sparse MoE 三重直交 `Expert-OrthoSlot`** &amp; **3 階層記憶 Web アプリ** | 256 エキスパート級 MoE での効率的継続学習と、日々の対話・視覚・永続学習の統合 UI | ・16-expert Top-2 MoE (8R, 3-seed): 更新わずか **12.5%** で R1 忘却 **3.6×↓**、OOD ドリフト **2.4×↓（最良）**<br>・`mini-llm-app` に L1 PHOTON 検索・L3 `S²-OrthoSlot` キュー API/UI・Spatial PHOTON v1/v2 API を統合 | [expert_orthoslot.py](src/mini_llm/frontier/expert_orthoslot.py)<br>[server.py](src/mini_llm/frontier/server.py) |
+| **5** | **`PulseKV v2`（新発明③）**<br>既存 LLM 向け・再学習ゼロ・FlashAttention 互換 KV 圧縮 | StreamingLLM は中盤ニードル全滅、H2O は FlashAttention 非両立という既存 KV 圧縮の壁 | ・**長文 12 問 Needle（Qwen3-1.7B, 再学習ゼロ）**: StreamingLLM `1/12`・Uniform `0/12` に対し、**`PulseKV v2 (25%)` = `11/12`（Full-KV `11/12` と完全同点・無劣化！）**<br>・**`+ WHT q4_0` で 14.2× KV 圧縮しても `11/12` 無劣化**、極限 **23.7× 圧縮** でも `7/12` 維持 | [pulse_kv.py](src/mini_llm/frontier/pulse_kv.py) |
+| **6** | **Sparse MoE 三重直交 `Expert-OrthoSlot`** &amp; **3 階層記憶 Web アプリ** | 256 エキスパート級 MoE での効率的継続学習と、日々の対話・視覚・永続学習の統合 UI | ・16-expert Top-2 MoE (8R, 3-seed): 更新わずか **12.5%** で R1 忘却 **3.6×↓**、OOD ドリフト **2.4×↓（最良）**<br>・`mini-llm-app` に L1 PHOTON 検索・L3 1クリック実学習・Spatial PHOTON v2 4K 質問・`PHOTON-Pulse` 脳を統合 | [expert_orthoslot.py](src/mini_llm/frontier/expert_orthoslot.py)<br>[server.py](src/mini_llm/frontier/server.py) |
 
 ---
 
@@ -94,8 +96,11 @@ uv run mini-llm-app --host 0.0.0.0 --port 7860
 ### 3. 独自研究・新発明の再現実験コマンド
 
 ```powershell
-# 全 48 件の単体・統合テストを実行（CPU のみでも約 25 秒で完走）
+# 全 51 件の単体・統合テストを実行（CPU のみでも約 30 秒で完走）
 uv run pytest -v
+
+# 0. PulseKV v2（新発明③）再学習ゼロ 14.2x KV 圧縮対決（要 Qwen3-1.7B）
+uv run python src/mini_llm/surgery/exp_pulse_kv_showdown.py
 
 # 1. PHOTON-Pulse（新発明①）vs 本家固定 PHOTON vs Flat Transformer
 uv run python src/mini_llm/surgery/exp_photon_pulse_invention.py
