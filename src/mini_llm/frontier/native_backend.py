@@ -24,6 +24,7 @@ from mini_llm.frontier.backends import GenerationResult, LLMBackend, render_chat
 from mini_llm.frontier.cartridge import CartridgeRegistry, InPlaceFastWeightInjector
 from mini_llm.frontier.expert_orthoslot import ExpertOrthoSlotManager
 from mini_llm.frontier.pulse_kv import PulseKVConfig, generate_with_pulse_kv
+from mini_llm.frontier_theories import generate_with_eat_mti
 
 
 class AetherNativeBackend(LLMBackend):
@@ -37,6 +38,7 @@ class AetherNativeBackend(LLMBackend):
         pulse_kv_min_tokens: int = 512,
         pulse_kv_keep_ratio: float = 0.25,
         pulse_kv_wht_q4: bool = True,
+        enable_eat_mti: bool = True,
         device: str = "cuda",
         model: Any | None = None,
         tokenizer: Any | None = None,
@@ -46,6 +48,7 @@ class AetherNativeBackend(LLMBackend):
         self.cartridge_dir = Path(cartridge_dir)
         self.registry = CartridgeRegistry(self.cartridge_dir)
         self.pulse_kv_min_tokens = max(128, int(pulse_kv_min_tokens))
+        self.enable_eat_mti = bool(enable_eat_mti)
         self.pulse_kv_config = PulseKVConfig(
             keep_ratio=pulse_kv_keep_ratio,
             sink_tokens=8,
@@ -122,6 +125,29 @@ class AetherNativeBackend(LLMBackend):
                     "effective_byte_compression": st["effective_byte_compression"],
                     "cartridge_injected": injected_id,
                     "cartridge_score": cart_score,
+                    "eat_mti_active": False,
+                }
+            elif enable_thinking and self.enable_eat_mti and hasattr(tokenizer, "encode"):
+                # ★ 深思考時は EAT (Entropy After </Think>) + MTI (高エントロピー分岐検知) を自動発動！
+                eat_res = generate_with_eat_mti(
+                    model,
+                    tokenizer,
+                    prompt,
+                    max_new_tokens=max_tokens,
+                    enable_eat=True,
+                )
+                text = eat_res["text"]
+                meta = {
+                    "pulse_kv_active": False,
+                    "token_compression": 1.0,
+                    "effective_byte_compression": 1.0,
+                    "cartridge_injected": injected_id,
+                    "cartridge_score": cart_score,
+                    "eat_mti_active": True,
+                    "eat_early_exited": eat_res["early_exited"],
+                    "eat_exit_reason": eat_res["exit_reason"],
+                    "mti_high_entropy_nodes": eat_res["mti_high_entropy_nodes"],
+                    "mean_entropy": eat_res["mean_entropy"],
                 }
             else:
                 # 短文時は標準 Greedy / Sampling 推論

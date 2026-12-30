@@ -17,6 +17,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from mini_llm.frontier_theories import miras_attentional_bias_loss_and_grad
+
 
 @dataclass
 class LayerMemoryState:
@@ -141,10 +143,14 @@ class NeuralMemory(nn.Module):
         s2_keep_frac: float = 0.20,
         s2_drop_svd: int = 1,
         meta_train_chunks: int = 1,  # >1 のとき学習中に因果チャンク単位で微分可能 Fast-Weight メタ学習を実施
+        attentional_bias: str = "l2",  # "l2" | "miras_huber" (Google MIRAS Yaad 頑健損失)
+        miras_huber_delta: float = 0.5,
     ) -> None:
         super().__init__()
         if memory_mode not in ("dense", "s2_sparse", "s2_ternary", "s2_slot"):
             raise ValueError(f"未知の memory_mode: {memory_mode}")
+        if attentional_bias not in ("l2", "miras_huber"):
+            raise ValueError(f"未知の attentional_bias: {attentional_bias}")
         self.d_model = d_model
         self.d_mem = d_mem or max(32, d_model // 2)
         self.base_lr = base_lr
@@ -152,6 +158,8 @@ class NeuralMemory(nn.Module):
         self.s2_keep_frac = s2_keep_frac
         self.s2_drop_svd = s2_drop_svd
         self.meta_train_chunks = max(1, int(meta_train_chunks))
+        self.attentional_bias = attentional_bias
+        self.miras_huber_delta = float(miras_huber_delta)
 
         # 記憶の読み書き用射影（事前学習で「何を覚えてどう引き出すか」を学ぶ）
         self.k_proj = nn.Linear(d_model, d_model, bias=False)
@@ -203,18 +211,23 @@ class NeuralMemory(nn.Module):
         v: torch.Tensor,
         w1: torch.Tensor,
         w2: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, float]:
-        """自己教師あり連想記憶損失 L = 0.5 * ||M(k) - v||^2 の解析的勾配 (dW1, dW2) を計算する."""
+    ) -> tuple[torch.Tensor, torch.Tensor, float, float]:
+        """自己教師あり連想記憶損失（L2 または MIRAS Huber 頑健損失）の解析的勾配 (dW1, dW2) を計算する."""
         pred, z, sig = self._memory_forward(k, w1, w2)
         h = z * sig
         # (B, T, d_model)
         err = pred - v
+        loss_elem, err_grad = miras_attentional_bias_loss_and_grad(
+            err,
+            bias_type=self.attentional_bias,
+            huber_delta=self.miras_huber_delta,
+        )
         norm_factor = float(k.size(1) * self.d_model)
-        loss_val = float((0.5 * err.pow(2).sum() / max(1.0, k.size(0) * norm_factor)).item())
+        loss_val = float((loss_elem.sum() / max(1.0, k.size(0) * norm_factor)).item())
 
         # 自己教師あり記憶損失の勾配（チャンク長に依存せず安定した更新幅になるよう平均化）
         # d_pred は (B, T, d_model)
-        d_pred = err / float(max(1, k.size(1)))
+        d_pred = err_grad / float(max(1, k.size(1)))
         d_w2 = torch.bmm(h.transpose(1, 2), d_pred)  # (B, d_mem, d_model)
 
         d_h = torch.bmm(d_pred, w2.transpose(1, 2))  # (B, T, d_mem)
@@ -340,7 +353,12 @@ class NeuralMemory(nn.Module):
 
             pred, z, sig = self._memory_forward(kc, w1, w2)
             h = z * sig
-            d_pred = (pred - vc) / float(max(1, kc.size(1)))
+            _, err_grad = miras_attentional_bias_loss_and_grad(
+                pred - vc,
+                bias_type=self.attentional_bias,
+                huber_delta=self.miras_huber_delta,
+            )
+            d_pred = err_grad / float(max(1, kc.size(1)))
             d_w2 = torch.bmm(h.transpose(1, 2), d_pred)
             d_h = torch.bmm(d_pred, w2.transpose(1, 2))
             d_z = d_h * (sig * (1.0 + z * (1.0 - sig)))

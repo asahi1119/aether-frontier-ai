@@ -630,6 +630,7 @@ def make_handler(state: AppState):
                 vlm_v2_rep = state.workspace_root / "checkpoints" / "Spatial-PHOTON-v2-Invention" / "spatial_photon_v2_report.json"
                 pulse_kv_rep = state.workspace_root / "checkpoints" / "PulseKV-Invention" / "pulse_kv_showdown_report.json"
                 strata_rep = state.workspace_root / "checkpoints" / "Strata-OrthoSlot-Fusion" / "strata_orthoslot_fusion_report.json"
+                v4_rep = state.workspace_root / "checkpoints" / "Frontier-Theories-v4" / "frontier_theories_v4_report.json"
                 self._send_json(
                     {
                         "spatial_photon": {
@@ -654,6 +655,14 @@ def make_handler(state: AppState):
                             "hot_expert_pinning": True,
                             "zero_replay_cold_l3": True,
                             "report_ready": strata_rep.is_file(),
+                        },
+                        "frontier_theories_v4": {
+                            "enabled": True,
+                            "mhc_birkhoff_sinkhorn": True,
+                            "engram_o1_ngram_memory": True,
+                            "miras_huber_attentional_bias": True,
+                            "eat_mti_refrain_controller": True,
+                            "report_ready": v4_rep.is_file(),
                         },
                         "hierarchical_decoder": {
                             "enabled": True,

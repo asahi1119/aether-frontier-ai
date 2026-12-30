@@ -25,6 +25,7 @@ from mini_llm.frontier.playbook import SelfEvolvingPlaybook
 from mini_llm.frontier.sandbox import extract_python_blocks, run_python_sandbox
 from mini_llm.frontier.tools import ToolRegistry, build_doc_index
 from mini_llm.frontier.verifiers import ConstraintVerifier
+from mini_llm.frontier_theories import EntropyAdaptiveController
 
 _TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL | re.IGNORECASE)
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
@@ -224,6 +225,8 @@ class UniversalAgent:
         constraint_verify_attempts = 0
         critic_ran = False
         python_verified_already = False
+        adaptive_ctrl = EntropyAdaptiveController()
+        refrain_warnings = 0
 
         for step in range(self.max_tool_steps + 1):
             use_think = self.decide_thinking(thinking_mode, user_message, step)
@@ -298,6 +301,12 @@ class UniversalAgent:
             think_text, body_text = split_thinking_and_answer(full_text)
             if think_text:
                 all_thinking.append(think_text)
+                if adaptive_ctrl.detect_refrain_redundancy(think_text):
+                    refrain_warnings += 1
+                    yield {
+                        "type": "status",
+                        "text": f"⚡ REFRAIN 過思考ループ検知 ({adaptive_ctrl.trace.exit_reason})",
+                    }
 
             tool_req = parse_tool_call(body_text) or parse_tool_call(full_text)
             if tool_req is None or step == self.max_tool_steps:
@@ -475,5 +484,6 @@ class UniversalAgent:
             "answer": final_answer,
             "thinking": "\n\n---\n\n".join(all_thinking),
             "tools_used": tools_used,
+            "refrain_warnings": refrain_warnings,
             "elapsed_s": round(time.perf_counter() - t0, 2),
         }

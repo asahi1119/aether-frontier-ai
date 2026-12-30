@@ -175,7 +175,7 @@
     <div class="pills">
       <span class="pill">Python 3.12 / PyTorch CUDA</span>
       <span class="pill">RTX 4070 (12GB VRAM)</span>
-      <span class="pill">93 / 93 Pytest PASS</span>
+      <span class="pill">97 / 97 Pytest PASS</span>
       <span class="pill">arXiv LaTeX Paper Ready</span>
       <span class="pill">Zero-Replay Continual Learning</span>
     </div>
@@ -300,6 +300,18 @@
             <td>Flat-6L: PPL 25.65 · 57.7t/s · 1.18MB</td>
             <td>PHOTON-C4+S²: <strong>25.26</strong> · 134.8t/s · 61KB</td>
             <td class="num">KV 19.2×↓ / 速度 2.34×↑</td>
+          </tr>
+          <tr class="hl">
+            <td>EAT + MTI 思考早期終了 (実機 Qwen3-1.7B, 220t枠)</td>
+            <td>通常思考 0/6 (過思考切れ · 1,320t · 51.1s)</td>
+            <td><strong>EAT+MTI: 6/6 (100%) · 694t · 26.0s</strong></td>
+            <td class="num">Token -47.4% / 1.96×↑</td>
+          </tr>
+          <tr class="hl">
+            <td>MIRAS Huber × S²-Slot (18×外れ値スパイク耐性)</td>
+            <td>標準 L2-Titans: 想起Drift 0.01213</td>
+            <td><strong>MIRAS-S²Slot: 想起Drift 0.00016</strong></td>
+            <td class="num">記憶保護 75.8×↑</td>
           </tr>
           <tr class="hl">
             <td>Strata-OrthoSlot (64Exp 1GB/層, VRAM 87.5%↓)</td>

@@ -19,6 +19,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from mini_llm.frontier_theories import EngramConditionalMemory, ManifoldHyperConnection
 from mini_llm.kv_cache import KVCacheConfig, LayerKVCache, ModelKVCache
 from mini_llm.neural_memory import LayerMemoryState, ModelMemoryState, NeuralMemory
 
@@ -44,6 +45,13 @@ class ModelConfig:
     s2_drop_svd: int = 1
     meta_train_chunks: int = 1  # >1 のとき事前学習中にも因果チャンク単位で Titans メタ記憶学習を実施
     recurrent_steps: int = 1  # Recurrent Depth 知見: >1 のとき中核ブロックを潜在空間で重み共有ループ反復
+    # Aether v4.0 最先端理論フラグ（既存チェックポイントと 100% 後方互換）
+    use_mhc: bool = False  # DeepSeek mHC: Birkhoff 多面体制約マルチストリーム残差
+    mhc_streams: int = 4
+    use_engram: bool = False  # DeepSeek Engram: 決定論的 N-Gram O(1) 条件付き記憶
+    engram_table_size: int = 4096
+    attentional_bias: str = "l2"  # "l2" | "miras_huber" (Google MIRAS 頑健記憶)
+    miras_huber_delta: float = 0.5
 
     def __post_init__(self) -> None:
         if self.recurrent_steps < 1:
@@ -82,6 +90,18 @@ class ModelConfig:
             d["meta_train_chunks"] = 1
         if "recurrent_steps" not in d:
             d["recurrent_steps"] = 1
+        if "use_mhc" not in d:
+            d["use_mhc"] = False
+        if "mhc_streams" not in d:
+            d["mhc_streams"] = 4
+        if "use_engram" not in d:
+            d["use_engram"] = False
+        if "engram_table_size" not in d:
+            d["engram_table_size"] = 4096
+        if "attentional_bias" not in d:
+            d["attentional_bias"] = "l2"
+        if "miras_huber_delta" not in d:
+            d["miras_huber_delta"] = 0.5
         return cls(**d)
 
     @classmethod
@@ -292,10 +312,23 @@ class TransformerBlock(nn.Module):
                 s2_keep_frac=config.s2_keep_frac,
                 s2_drop_svd=config.s2_drop_svd,
                 meta_train_chunks=config.meta_train_chunks,
+                attentional_bias=config.attentional_bias,
+                miras_huber_delta=config.miras_huber_delta,
             )
         else:
             self.mem_norm = None
             self.neural_memory = None
+
+        if config.use_mhc:
+            self.mhc_attn: ManifoldHyperConnection | None = ManifoldHyperConnection(
+                config.d_model, n_streams=config.mhc_streams
+            )
+            self.mhc_ffn: ManifoldHyperConnection | None = ManifoldHyperConnection(
+                config.d_model, n_streams=config.mhc_streams
+            )
+        else:
+            self.mhc_attn = None
+            self.mhc_ffn = None
 
     def forward(
         self,
@@ -307,6 +340,19 @@ class TransformerBlock(nn.Module):
         memory_state: LayerMemoryState | None = None,
         update_memory: bool = True,
     ) -> torch.Tensor:
+        if self.mhc_attn is not None and self.mhc_ffn is not None and x.ndim == 4:
+            # DeepSeek mHC マルチストリーム残差 (B, T, n_streams, D)
+            h_in, c_attn = self.mhc_attn.aggregate(x)
+            attn_out = self.attn(self.attn_norm(h_in), rope_cos, rope_sin, kv_cache=kv_cache, pos_offset=pos_offset)
+            if self.neural_memory is not None and self.mem_norm is not None:
+                attn_out = attn_out + self.neural_memory(
+                    self.mem_norm(h_in), state=memory_state, update_memory=update_memory
+                )
+            x = self.mhc_attn.scatter_add(x, attn_out, c_attn)
+            h_ffn, c_ffn = self.mhc_ffn.aggregate(x)
+            ffn_out = self.ffn(self.ffn_norm(h_ffn))
+            return self.mhc_ffn.scatter_add(x, ffn_out, c_ffn)
+
         x = x + self.attn(self.attn_norm(x), rope_cos, rope_sin, kv_cache=kv_cache, pos_offset=pos_offset)
         if self.neural_memory is not None and self.mem_norm is not None:
             x = x + self.neural_memory(self.mem_norm(x), state=memory_state, update_memory=update_memory)
@@ -323,6 +369,15 @@ class MiniLLM(nn.Module):
 
         self.token_embedding = nn.Embedding(config.vocab_size, config.d_model)
         self.emb_dropout = nn.Dropout(config.dropout)
+        # DeepSeek Engram: 初期層で静的 N-Gram 知識を O(1) 検索し、深い層を計算専用へ解放
+        if config.use_engram:
+            self.engram: EngramConditionalMemory | None = EngramConditionalMemory(
+                config.d_model,
+                table_size=config.engram_table_size,
+                dropout=config.dropout,
+            )
+        else:
+            self.engram = None
         self.blocks = nn.ModuleList([TransformerBlock(config) for _ in range(config.n_layers)])
         # Recurrent Depth 用: ループ各回で入力表現 (prelude 出力) を注入して潜在ドリフトを防ぐ軽量ゲート
         if config.recurrent_steps > 1:
@@ -343,6 +398,14 @@ class MiniLLM(nn.Module):
         self.register_buffer("rope_sin", rope_sin, persistent=False)
 
         self.apply(self._init_weights)
+        # Engram / mHC の専用パラメータ初期化を保護（apply による上書き防止）
+        if self.config.use_mhc:
+            for blk in self.blocks:
+                for mhc in (blk.mhc_attn, blk.mhc_ffn):
+                    if mhc is not None:
+                        nn.init.zeros_(mhc.pre_proj.weight)
+                        nn.init.zeros_(mhc.post_proj.weight)
+                        nn.init.zeros_(mhc.res_proj.weight)
         for name, param in self.named_parameters():
             if name.endswith(("out_proj.weight", "down_proj.weight")):
                 nn.init.normal_(param, mean=0.0, std=0.02 / (2 * config.n_layers) ** 0.5)
@@ -425,6 +488,7 @@ class MiniLLM(nn.Module):
         memory_state: ModelMemoryState | None = None,
         update_memory: bool = True,
         recurrent_steps: int | None = None,
+        prev_tokens: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """順伝播。kv_cache で高速増分デコード、memory_state で推論時重み更新、recurrent_steps で潜在空間ループ思考を行う."""
         _, seq_len = input_ids.shape
@@ -435,6 +499,11 @@ class MiniLLM(nn.Module):
             )
 
         x = self.emb_dropout(self.token_embedding(input_ids))
+        if self.engram is not None:
+            x = x + self.engram(x, input_ids, prev_tokens=prev_tokens)
+        if self.config.use_mhc:
+            # 1 本残差 (B, T, D) を幅 n_streams のマルチストリーム (B, T, n, D) へ展開
+            x = x.unsqueeze(-2).expand(-1, -1, self.config.mhc_streams, -1).contiguous()
         sched = self._execution_schedule(recurrent_steps)
         prelude_x: torch.Tensor | None = None
 
@@ -455,6 +524,9 @@ class MiniLLM(nn.Module):
             )
             if step_slot == 0:
                 prelude_x = x
+        if self.config.use_mhc and x.ndim == 4:
+            # マルチストリームを平均プーリングで 1 本へ収束（Birkhoff 対称性により情報保存）
+            x = x.mean(dim=-2)
         x = self.final_norm(x)
         logits = self.lm_head(x)
 
@@ -540,8 +612,14 @@ class MiniLLM(nn.Module):
                             logits, _ = self(cond_ids, memory_state=mem_state, update_memory=False, recurrent_steps=recurrent_steps)
                         else:
                             # Prefill で記憶を書き込んだあと、1トークン生成中は安定のため記憶読み出し専用
+                            prev_ctx = generated[:, max(0, generated.size(1) - 3) : -1]
                             logits, _ = self(
-                                generated[:, -1:], kv_cache=cache, memory_state=mem_state, update_memory=False, recurrent_steps=recurrent_steps
+                                generated[:, -1:],
+                                kv_cache=cache,
+                                memory_state=mem_state,
+                                update_memory=False,
+                                recurrent_steps=recurrent_steps,
+                                prev_tokens=prev_ctx,
                             )
                 else:
                     cond_ids = generated[:, -self.config.context_length :]

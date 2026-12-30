@@ -11,7 +11,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white" alt="Python 3.12+">
   <img src="https://img.shields.io/badge/PyTorch-2.6+%20CUDA-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
-  <img src="https://img.shields.io/badge/Tests-93%20Passed-2EA043" alt="93 Passed">
+  <img src="https://img.shields.io/badge/Tests-97%20Passed-2EA043" alt="97 Passed">
   <img src="https://img.shields.io/badge/Hardware-RTX%204070%2012GB-76B900?logo=nvidia&logoColor=white" alt="RTX 4070">
   <img src="https://img.shields.io/badge/Portfolio-docs%2Findex.html-6366F1" alt="Portfolio">
 </p>
@@ -42,6 +42,7 @@
 | **4** | **`Query-Guided Spatial PHOTON v2`（新発明②）**<br>再学習ゼロ・Scout-and-Sniper 4K 視覚高速化 | 4K 画像（8,160 視覚トークン）を既存 VLM に通すと激重、一方エッジ密度のみの v1 は全面密集画面で迷う問題 | ・**4K スクショ 6 問（Qwen3.5-4B BF16）**: 単純縮小 `0/6` → Spatial PHOTON **`6/6`（100%）**、ViT **22.3× 高速**（`3,622 → 162 ms`）<br>・**12 パネル超高密度 4K 6 問**: v1 `1/6` → **Query-Guided v2 `5/6`（Scout 狙撃 6/6 = 100%）**、トークン **16.8× 削減**・ViT **82 ms** | [spatial_photon.py](src/mini_llm/frontier/spatial_photon.py) |
 | **5** | **`PulseKV v2`（新発明③）**<br>既存 LLM 向け・再学習ゼロ・FlashAttention 互換 KV 圧縮 | StreamingLLM は中盤ニードル全滅、H2O は FlashAttention 非両立という既存 KV 圧縮の壁 | ・**長文 12 問 Needle（Qwen3-1.7B, 再学習ゼロ）**: StreamingLLM `1/12`・Uniform `0/12` に対し、**`PulseKV v2 (25%)` = `11/12`（Full-KV `11/12` と完全同点・無劣化！）**<br>・**`+ WHT q4_0` で 14.2× KV 圧縮しても `11/12` 無劣化**、極限 **23.7× 圧縮** でも `7/12` 維持 | [pulse_kv.py](src/mini_llm/frontier/pulse_kv.py) |
 | **6** | **`Strata-OrthoSlot`（新発明④）** &amp; **Strata 3階層連携 / v3.0 統合アプリ** | 12GB GPU で 64〜256 エキスパート級 MoE の VRAM 制限と継続学習の忘却を同時解決する課題 | ・**64-Exp 1GB/層 RTX 4070 実測（VRAM 87.5%削減）**: Hot-Core ピン留めで LRU スラッシング突破（ヒット **`31.4→44.2%`**・PCIe 転送 **1.79×↓**・**1.50× 高速**）＋休眠 L3 で **R1 忘却 114.2×↓**・**OOD ドリフト 81.0×↓**<br>・**`StrataBackend` 融合**: `Niko1221/Strata` API 自動検出・SSE ストリーミング・UI 1クリック接続＋`AetherNativeBackend` / L3 自動想起 / 4K 会話保存を 1 本に結線 | [expert_orthoslot.py](src/mini_llm/frontier/expert_orthoslot.py)<br>[strata_backend.py](src/mini_llm/frontier/strata_backend.py)<br>[native_backend.py](src/mini_llm/frontier/native_backend.py)<br>[server.py](src/mini_llm/frontier/server.py) |
+| **7** | **Aether v4.0 最先端 4 大理論パック**<br>(`mHC` / `Engram` / `MIRAS` / `EAT+MTI`) | 多層残差発散、FFN への静的暗記負担、外れ値による記憶崩壊、推論モデルの過思考（Overthinking） | ・**DeepSeek `mHC`**: 16 層伝播で非制約 HC `1,870×` 爆発 → Birkhoff 射影 **`1.0000×` 完全安定**（誤差 `2.57e-5`）<br>・**DeepSeek `Engram`**: $O(1)$ N-Gram 記憶で Val Loss **`0.0272 → 0.0232` (-14.7%)**<br>・**Google `MIRAS` Huber × `S²-Slot`**: 18× 外れ値スパイク下の記憶ドリフト **75.8× 削減**<br>・**`EAT + MTI` on `Qwen3-1.7B`**: 220t 予算下の過思考打ち切り `0/6` → **`6/6`（100%）**・トークン **`-47.4%`**・**`1.96×` 高速化** | [frontier_theories.py](src/mini_llm/frontier_theories.py)<br>[model.py](src/mini_llm/model.py)<br>[neural_memory.py](src/mini_llm/neural_memory.py) |
 
 ---
 
@@ -103,8 +104,11 @@ uv run mini-llm-cartridge --help
 ### 3. 独自研究・新発明の再現実験コマンド
 
 ```powershell
-# 全 93 件の単体・統合テストを実行（引数なし・CPU のみでも約 45 秒で完走）
+# 全 97 件の単体・統合テストを実行（引数なし・CPU のみでも約 45 秒で完走）
 uv run pytest -v
+
+# Aether v4.0 最先端 4 大理論パック (mHC / Engram / MIRAS / EAT+MTI) 実測ベンチマーク
+uv run python src/mini_llm/surgery/exp_frontier_theories_v4.py
 
 # Strata-OrthoSlot（新発明④）64-Expert VRAM 87.5%削減 × ゼロ忘却継続学習ベンチマーク
 uv run python src/mini_llm/surgery/exp_strata_orthoslot_fusion.py
@@ -134,8 +138,9 @@ uv run python src/mini_llm/surgery/exp_moe_expert_orthoslot.py
 
 ```text
 src/mini_llm/
-  ├── model.py                  # 自作 MiniLLM 本体（GQA + QK-Norm + RoPE + SwiGLU + Recurrent Depth）
-  ├── neural_memory.py          # Titans / S²-Titans 短期脳（Meta-TTT 微分可能メタ記憶）
+  ├── model.py                  # 自作 MiniLLM 本体（GQA + QK-Norm + RoPE + SwiGLU + mHC + Engram）
+  ├── neural_memory.py          # Titans / S²-Titans / MIRAS Huber 頑健短期脳（Meta-TTT 対応）
+  ├── frontier_theories.py      # ★ Aether v4.0: DeepSeek mHC / Engram / Google MIRAS / EAT+MTI+REFRAIN
   ├── kv_cache.py               # Walsh-Hadamard 回転 q4_0 / q8_0 KV 量子化 + Attention Sink 保護
   ├── photon_hierarchy.py       # 本家 PHOTON 垂直マルチ解像度デコーダ（Bottom-Up → RecGen → Top-Down）
   ├── photon_pulse.py           # ★ 新発明①: PHOTON-Pulse（動的サプライズ境界 + パルス記憶バンク Cross-Readout）
@@ -161,7 +166,7 @@ docs/
   ├── invention_pulse_kv.md
   └── paper_spectral_coordinate_paradox.md
 paper/                          # arXiv 提出形式 LaTeX 論文一式（main.tex, references.bib, figures/）
-tests/                          # 全 93 件の単体・統合テストスイート（14 テストファイル）
+tests/                          # 全 97 件の単体・統合テストスイート（15 テストファイル）
 ```
 
 ---
