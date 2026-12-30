@@ -573,6 +573,21 @@ class QueryGuidedSpatialPhoton:
             rois.append(SpatialROI(x1=x1, y1=y1, x2=x2, y2=y2, score=1.0, visual_tokens=n_tok))
         return crops, rois, total_tok
 
+    _vlm_cache: dict[str, tuple[Any, Any]] = {}
+
+    @classmethod
+    def unload_cached_qwen35(cls) -> bool:
+        """保持中の Qwen3.5 VLM キャッシュを解放して VRAM を空ける."""
+        import gc
+
+        if not cls._vlm_cache:
+            return False
+        cls._vlm_cache.clear()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return True
+
     def answer_with_qwen35(
         self,
         image: Image.Image,
@@ -589,11 +604,19 @@ class QueryGuidedSpatialPhoton:
         from transformers import AutoModelForImageTextToText, AutoTokenizer
 
         t0 = time.perf_counter()
-        tokenizer = AutoTokenizer.from_pretrained(model_id)
-        model = AutoModelForImageTextToText.from_pretrained(
-            model_id, dtype=torch.bfloat16, device_map="cuda", use_kernels=False
-        )
-        model.eval()
+        cached = self._vlm_cache.get(model_id)
+        if cached is not None:
+            model, tokenizer = cached
+            reused_cache = True
+        else:
+            tokenizer = AutoTokenizer.from_pretrained(model_id)
+            model = AutoModelForImageTextToText.from_pretrained(
+                model_id, dtype=torch.bfloat16, device_map="cuda", use_kernels=False
+            )
+            model.eval()
+            reused_cache = False
+            if not unload_after:
+                self._vlm_cache[model_id] = (model, tokenizer)
         try:
             scout_img, _ = self.build_scout_image(image)
             scout_prompt = self.build_scout_prompt(question, max_cells=max_cells)
@@ -631,10 +654,12 @@ class QueryGuidedSpatialPhoton:
                 "naive_visual_tokens": naive_tok,
                 "token_reduction_ratio": round(float(naive_tok) / max(1.0, float(tot_tok)), 2),
                 "rois": [r.to_dict() for r in rois],
+                "reused_cache": reused_cache,
                 "elapsed_s": round(time.perf_counter() - t0, 2),
             }
         finally:
             if unload_after:
+                self._vlm_cache.pop(model_id, None)
                 del model
                 gc.collect()
                 if torch.cuda.is_available():

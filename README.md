@@ -11,7 +11,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white" alt="Python 3.12+">
   <img src="https://img.shields.io/badge/PyTorch-2.6+%20CUDA-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
-  <img src="https://img.shields.io/badge/Tests-51%20Passed-2EA043" alt="51 Passed">
+  <img src="https://img.shields.io/badge/Tests-91%20Passed-2EA043" alt="91 Passed">
   <img src="https://img.shields.io/badge/Hardware-RTX%204070%2012GB-76B900?logo=nvidia&logoColor=white" alt="RTX 4070">
   <img src="https://img.shields.io/badge/Portfolio-docs%2Findex.html-6366F1" alt="Portfolio">
 </p>
@@ -41,7 +41,7 @@
 | **3** | **`PHOTON-Pulse`（新発明①）**<br>動的サプライズ階層デコーダ × パルス記憶バンク × `S²-Titans` | 本家 PHOTON の「固定チャンク長 $C$ による重要情報の潰れ」と「単一 Top-Down 状態ボトルネック」 | ・**未見 500 問 MQAR 想起**: **`32.0%`**（本家固定 PHOTON `6.8%` の **4.7×**、標準 Transformer `12.8%` の **2.5×**）<br>・ラベルなし重要箇所選択性 **`412.5×`**、KV メモリ Flat 比 **5.0× 圧縮**（厳密因果＆RecGen 完全一致）<br>・垂直階層＋`S²-Titans` 融合で WHT `q4_0` KV **19.2× 圧縮**・速度 **2.34×**・Val PPL 最良化 | [photon_pulse.py](src/mini_llm/photon_pulse.py)<br>[photon_hierarchy.py](src/mini_llm/photon_hierarchy.py) |
 | **4** | **`Query-Guided Spatial PHOTON v2`（新発明②）**<br>再学習ゼロ・Scout-and-Sniper 4K 視覚高速化 | 4K 画像（8,160 視覚トークン）を既存 VLM に通すと激重、一方エッジ密度のみの v1 は全面密集画面で迷う問題 | ・**4K スクショ 6 問（Qwen3.5-4B BF16）**: 単純縮小 `0/6` → Spatial PHOTON **`6/6`（100%）**、ViT **22.3× 高速**（`3,622 → 162 ms`）<br>・**12 パネル超高密度 4K 6 問**: v1 `1/6` → **Query-Guided v2 `5/6`（Scout 狙撃 6/6 = 100%）**、トークン **16.8× 削減**・ViT **82 ms** | [spatial_photon.py](src/mini_llm/frontier/spatial_photon.py) |
 | **5** | **`PulseKV v2`（新発明③）**<br>既存 LLM 向け・再学習ゼロ・FlashAttention 互換 KV 圧縮 | StreamingLLM は中盤ニードル全滅、H2O は FlashAttention 非両立という既存 KV 圧縮の壁 | ・**長文 12 問 Needle（Qwen3-1.7B, 再学習ゼロ）**: StreamingLLM `1/12`・Uniform `0/12` に対し、**`PulseKV v2 (25%)` = `11/12`（Full-KV `11/12` と完全同点・無劣化！）**<br>・**`+ WHT q4_0` で 14.2× KV 圧縮しても `11/12` 無劣化**、極限 **23.7× 圧縮** でも `7/12` 維持 | [pulse_kv.py](src/mini_llm/frontier/pulse_kv.py) |
-| **6** | **Sparse MoE 三重直交 `Expert-OrthoSlot`** &amp; **3 階層記憶 Web アプリ** | 256 エキスパート級 MoE での効率的継続学習と、日々の対話・視覚・永続学習の統合 UI | ・16-expert Top-2 MoE (8R, 3-seed): 更新わずか **12.5%** で R1 忘却 **3.6×↓**、OOD ドリフト **2.4×↓（最良）**<br>・`mini-llm-app` に L1 PHOTON 検索・L3 1クリック実学習・Spatial PHOTON v2 4K 質問・`PHOTON-Pulse` 脳を統合 | [expert_orthoslot.py](src/mini_llm/frontier/expert_orthoslot.py)<br>[server.py](src/mini_llm/frontier/server.py) |
+| **6** | **Sparse MoE 三重直交 `Expert-OrthoSlot`** &amp; **v3.0 統合プラットフォーム** | 256 エキスパート級 MoE での効率的継続学習と、独自発明群の普段使いアプリへの本接続 | ・16-expert Top-2 MoE (8R, 3-seed): 更新わずか **12.5%** で R1 忘却 **3.6×↓**、OOD ドリフト **2.4×↓（最良）**<br>・**v3.0 統合**: `AetherNativeBackend`（L3 `.aether1b` 自動ホットスワップ × `PulseKV v2`）・`UniversalAgent` への L3 永続記憶自動注入・`--backend auto` 自動起動・4K 質問の会話履歴保存を 1 本に結線 | [expert_orthoslot.py](src/mini_llm/frontier/expert_orthoslot.py)<br>[native_backend.py](src/mini_llm/frontier/native_backend.py)<br>[server.py](src/mini_llm/frontier/server.py) |
 
 ---
 
@@ -83,20 +83,25 @@ uv sync --extra dev --extra surgery
 ### 2. 万能ローカル AI Web アプリを起動（`mini-llm-app`）
 
 ```powershell
+# ローカル最良モデルを自動検出し、クラッシュゼロで起動（--backend auto が既定）
 uv run mini-llm-app --open
+# 独自統合バックエンド（PulseKV v2 × L3 カートリッジ自動着脱）で起動する場合
+uv run mini-llm-app --backend native --open
 # 同一 Wi-Fi のスマホからもアクセスする場合
 uv run mini-llm-app --host 0.0.0.0 --port 7860
+# .aether1b メモリカートリッジ管理 CLI
+uv run mini-llm-cartridge --help
 ```
 
 主なエンドポイント:
-- `GET /api/continual/status` / `POST /api/continual/queue` / `POST /api/continual/train` — L3 `S²-AdaptiveOrthoSlot` セッション監視・予約・**1 クリック実学習＆`.aether1b` カートリッジ自動出力**
-- `POST /api/vision/spatial-photon` / `POST /api/vision/spatial-photon-v2` / `POST /api/vision/ask` — 再学習なし 4K 視覚圧縮＆**Scout-and-Sniper ライブ 4K 画像質問（Qwen3.5-4B）**
-- `GET /api/photon/extensions` / `POST /api/switch-model`（`mini-photon-pulse` 対応） — 自作 `PHOTON-Pulse v2` 脳のライブ切替対話・稼働状況確認
+- `GET /api/continual/status` / `POST /api/continual/queue` / `POST /api/continual/train` — L3 `S²-AdaptiveOrthoSlot` セッション監視・予約・**1 クリック実学習＆`.aether1b` カートリッジ自動出力**（学習済み知識は直後の通常チャットへ自動反映）
+- `POST /api/vision/spatial-photon` / `POST /api/vision/spatial-photon-v2` / `POST /api/vision/ask` / `POST /api/vision/unload` — 再学習なし 4K 視覚圧縮＆**Scout-and-Sniper ライブ 4K 画像質問（会話履歴自動保存・VRAM 即時解放対応）**
+- `GET /api/photon/extensions` / `POST /api/switch-model`（`aether-native-1.7b`, `mini-photon-pulse` 等） — 独自統合脳および自作 `PHOTON-Pulse v2` 脳のライブ切替対話
 
 ### 3. 独自研究・新発明の再現実験コマンド
 
 ```powershell
-# 全 51 件の単体・統合テストを実行（CPU のみでも約 30 秒で完走）
+# 全 91 件の単体・統合テストを実行（引数なし・CPU のみでも約 40 秒で完走）
 uv run pytest -v
 
 # 0. PulseKV v2（新発明③）再学習ゼロ 14.2x KV 圧縮対決（要 Qwen3-1.7B）
@@ -131,20 +136,26 @@ src/mini_llm/
   ├── photon_pulse.py           # ★ 新発明①: PHOTON-Pulse（動的サプライズ境界 + パルス記憶バンク Cross-Readout）
   ├── frontier/
   │   ├── cartridge.py          # ★ S²-AdaptiveOrthoSlot 継続学習エンジン & 1-Bit / スパース3値カートリッジ
+  │   ├── cartridge_cli.py      # .aether1b カートリッジ管理 CLI（mini-llm-cartridge）
   │   ├── expert_orthoslot.py   # ★ Sparse MoE 向け三重直交 Expert-OrthoSlot マネージャ
+  │   ├── pulse_kv.py           # ★ 新発明③: PulseKV v2（既存 LLM 向け・再学習ゼロ・14.2x KV 圧縮）
+  │   ├── native_backend.py     # ★ AetherNativeBackend（L3 カートリッジ自動着脱 × PulseKV v2 統合脳）
   │   ├── spatial_photon.py     # ★ 新発明②: 再学習ゼロ Spatial PHOTON v1 & Query-Guided v2
   │   ├── unified_photon.py     # L1 PHOTON × L2 S²-Titans × L3 S²-OrthoSlot 3 階層統合エンジン
-  │   ├── server.py             # HTTP + SSE Web サーバー（mini-llm-app）
-  │   └── web/index.html        # ローカル AI ブラウザ UI（L3 予約 & Spatial PHOTON UI 統合）
+  │   ├── l3_worker.py          # L3 永続学習ワーカー & 学習済み知識リトリーバ
+  │   ├── agent.py              # UniversalAgent（L1 検索・L3 記憶自動注入・Opus Critic・サンドボックス）
+  │   ├── server.py             # HTTP + SSE Web サーバー（mini-llm-app, --backend auto 既定）
+  │   └── web/index.html        # ローカル AI ブラウザ UI（L3 予約・学習 & Spatial PHOTON 会話統合）
   └── surgery/                  # 全再現実験スクリプト群（10R 耐久 / 4B 混合 / 自己進化 RLVR / 4K VLM 等）
 docs/
   ├── index.html                # Web 公開・GitHub Pages 対応ポートフォリオサイト
   ├── PORTFOLIO.md              # 採用・技術紹介用ポートフォリオ詳報（Markdown）
   ├── paper_s2_orthoslot_continual.md
   ├── invention_photon_pulse.md
+  ├── invention_pulse_kv.md
   └── paper_spectral_coordinate_paradox.md
 paper/                          # arXiv 提出形式 LaTeX 論文一式（main.tex, references.bib, figures/）
-tests/                          # 全 46 件の単体・統合テストスイート
+tests/                          # 全 91 件の単体・統合テストスイート（13 テストファイル）
 ```
 
 ---

@@ -51,8 +51,84 @@ _L1_STOPWORDS = frozenset(
         "is", "in", "on", "at", "to", "of", "by", "as", "an", "or", "be", "it",
         "give", "name", "many", "much", "exact", "used", "using", "under", "about",
         "known", "called", "most", "made", "did", "can", "will", "not",
+        "教えて", "何ですか", "なんですか", "について", "ください", "ですか", "ますか",
+        "どれ", "どこ", "いつ", "なぜ", "どうして", "お願い", "確認", "質問",
     }
 )
+
+_JP_CONTENT_RE = re.compile(r"[\u4e00-\u9fff]{2,}|[\u30a0-\u30ffー]{2,}")
+_EN_CODE_RE = re.compile(r"[a-z0-9][a-z0-9_\-]{1,}")
+
+
+def _extract_l1_tokens(text: str) -> set[str]:
+    """英数コード・固有名詞および日本語の漢字/カタカナ語塊を助詞ノイズなしで抽出する."""
+    low = text.lower()
+    toks: set[str] = set()
+    for t in _EN_CODE_RE.findall(low):
+        if t not in _L1_STOPWORDS:
+            toks.add(t)
+            if "-" in t or "_" in t:
+                for p in re.split(r"[\-_]", t):
+                    if len(p) >= 2 and p not in _L1_STOPWORDS:
+                        toks.add(p)
+    for t in _JP_CONTENT_RE.findall(text):
+        if t not in _L1_STOPWORDS:
+            toks.add(t)
+    return toks
+
+
+def _is_specific_l1_token(tok: str) -> bool:
+    """単一語一致でも発火してよい特異トークン（コード番号・長英単語・漢字/カタカナ語塊）か判定."""
+    if re.search(r"[\d\-]", tok):
+        return True
+    if _JP_CONTENT_RE.fullmatch(tok) and len(tok) >= 2:
+        return True
+    return len(tok) >= 6
+
+
+def score_l1_lines(
+    query: str,
+    lines: list[str],
+    *,
+    top_k: int = 4,
+    min_score: float = 1.2,
+) -> list[dict[str, Any]]:
+    """PHOTON 式の質問保持＋ストップワード除外＋固有名詞/コード一致スコアで厳密行を抽出する."""
+    if not lines:
+        return []
+    q_rank, _ = extract_question_block(query)
+    q_low = q_rank.lower().strip()
+    expanded_q = _extract_l1_tokens(q_rank)
+    if not expanded_q:
+        return []
+
+    n_lines = len(lines)
+    line_tok_sets: list[set[str]] = []
+    df: dict[str, int] = {}
+    for line in lines:
+        lset = _extract_l1_tokens(line)
+        line_tok_sets.append(lset)
+        for t in lset:
+            df[t] = df.get(t, 0) + 1
+
+    scored: list[tuple[float, int, str]] = []
+    for idx, (line, lset) in enumerate(zip(lines, line_tok_sets), 1):
+        if line.lower().strip() == q_low:
+            continue
+        matched = expanded_q & lset
+        if not matched:
+            continue
+        idf_sum = 0.0
+        for t in matched:
+            idf = (1.0 + (n_lines / max(1, df.get(t, 1))) ** 0.5) * 0.5
+            idf_sum += idf * (1.8 if _is_specific_l1_token(t) else 0.7)
+        score = idf_sum / max(1.0, len(expanded_q) ** 0.5)
+        has_specific = any(_is_specific_l1_token(t) for t in matched)
+        if score >= min_score and (len(matched) >= 2 or has_specific):
+            scored.append((score, idx, line))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [{"line_no": ln, "text": txt, "score": round(sc, 4)} for sc, ln, txt in scored[:top_k]]
 
 
 @dataclass
@@ -261,59 +337,7 @@ class UnifiedPhotonOrthoEngine:
 
     def retrieve_l1(self, query: str, *, top_k: int = 4, min_score: float = 1.2) -> list[dict[str, Any]]:
         """PHOTON 式の質問保持＋ストップワード除外＋固有名詞/コード一致スコアで厳密行を抽出する."""
-        if not self._l1_lines:
-            return []
-        q_rank, _ = extract_question_block(query)
-        q_low = q_rank.lower()
-        raw_q = re.findall(r"[a-z0-9][a-z0-9_\-]{1,}|[\u3040-\u30ff\u4e00-\u9fff]{2,}", q_low)
-        q_tokens = {t for t in raw_q if t not in _L1_STOPWORDS}
-        # Split hyphenated entity codes (e.g. "chronos-loom" -> also match "chronos", "loom")
-        expanded_q = set(q_tokens)
-        for t in list(q_tokens):
-            if "-" in t:
-                for p in t.split("-"):
-                    if len(p) >= 2 and p not in _L1_STOPWORDS:
-                        expanded_q.add(p)
-        if not expanded_q:
-            return []
-
-        # Document frequency across L1 lines so rare entity/code terms dominate over generic nouns
-        n_lines = len(self._l1_lines)
-        line_tok_sets: list[set[str]] = []
-        df: dict[str, int] = {}
-        for line in self._l1_lines:
-            raw_l = re.findall(r"[a-z0-9][a-z0-9_\-]{1,}|[\u3040-\u30ff\u4e00-\u9fff]{2,}", line.lower())
-            lset = {t for t in raw_l if t not in _L1_STOPWORDS}
-            for t in list(lset):
-                if "-" in t:
-                    for p in t.split("-"):
-                        if len(p) >= 2 and p not in _L1_STOPWORDS:
-                            lset.add(p)
-            line_tok_sets.append(lset)
-            for t in lset:
-                df[t] = df.get(t, 0) + 1
-
-        scored: list[tuple[float, int, str]] = []
-        for idx, (line, lset) in enumerate(zip(self._l1_lines, line_tok_sets), 1):
-            if line.lower().strip() == q_low.strip():
-                continue
-            matched = expanded_q & lset
-            if not matched:
-                continue
-            idf_sum = 0.0
-            for t in matched:
-                # Rare entity/code terms (digits, hyphens, or unique terms) carry high weight
-                idf = (1.0 + (n_lines / max(1, df.get(t, 1))) ** 0.5) * 0.5
-                is_specific = bool(re.search(r"[\d\-]", t)) or len(t) >= 6
-                idf_sum += idf * (1.8 if is_specific else 0.7)
-            score = idf_sum / max(1.0, len(expanded_q) ** 0.5)
-            # Require at least 2 content matches OR 1 specific entity/code match to avoid generic false triggers
-            has_specific = any(bool(re.search(r"[\d\-]", t)) or len(t) >= 6 for t in matched)
-            if score >= min_score and (len(matched) >= 2 or has_specific):
-                scored.append((score, idx, line))
-
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return [{"line_no": ln, "text": txt, "score": round(sc, 4)} for sc, ln, txt in scored[:top_k]]
+        return score_l1_lines(query, self._l1_lines, top_k=top_k, min_score=min_score)
 
     # ---- L3: S²-AdaptiveOrthoSlot 永続重み定着 ----
     @torch.no_grad()

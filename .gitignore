@@ -14,6 +14,7 @@ data/app/
 colab/*.zip
 paper/arxiv_submission.zip
 tools/
+archive/
 *.dll
 *.exe
 nul

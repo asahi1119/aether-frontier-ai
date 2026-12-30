@@ -4,7 +4,7 @@
 
 - **Web ポートフォリオ（GitHub Pages 対応）**: [docs/index.html](index.html)
 - **リポジトリトップ**: [README.md](../README.md)
-- **自動テスト**: `uv run pytest -v`（全 46 件 PASS）
+- **自動テスト**: `uv run pytest -v`（全 91 件 PASS・孤立コアモジュール 0 件）
 
 ---
 
@@ -69,7 +69,7 @@
 
 ### 成果 ⑤：Sparse MoE 三重直交 `Expert-OrthoSlot` & 3 階層記憶 Web アプリ統合
 - **Sparse MoE 継続学習**: 256 エキスパート級（`Qwen4-35B-A3B` 等）向けに **「OOD 休眠エキスパート選択 × 活性 Null-Space × スパース 3 値スロット」** の三重直交マネージャを実装（[expert_orthoslot.py](../src/mini_llm/frontier/expert_orthoslot.py)）。16-expert Top-2 MoE (8R, 3-seed) で更新わずか **12.5%** のまま R1 忘却 **3.6 倍削減**、OOD ドリフト **2.4 倍削減（最良）**。
-- **プロダクト統合（`mini-llm-app`）**: Python 標準ライブラリのみで動作する HTTP + SSE サーバー（[server.py](../src/mini_llm/frontier/server.py)）とブラウザ UI（[index.html](../src/mini_llm/frontier/web/index.html)）に、L1 PHOTON 検索・L3 継続学習キュー API/UI・Spatial PHOTON v1/v2 API を統合。
+- **プロダクト統合（`mini-llm-app` v3.0）**: Python 標準ライブラリのみで動作する HTTP + SSE サーバー（[server.py](../src/mini_llm/frontier/server.py)）とブラウザ UI（[index.html](../src/mini_llm/frontier/web/index.html)）に、**`AetherNativeBackend`**（`.aether1b` L3 カートリッジ自動ホットスワップ × `PulseKV v2` 14.2× 長文圧縮）、`UniversalAgent` への L3 学習済み記憶の自動想起注入、`--backend auto` ゼロクラッシュ自動起動、Spatial PHOTON v2 4K 質問の会話履歴自動保存を完全統合。
 
 ---
 
@@ -79,5 +79,5 @@
 |---|---|
 | 言語・基盤 | Python 3.12, PyTorch 2.11 (CUDA 12.8), NumPy, Pillow |
 | LLM / VLM 研究 | Transformers (`Qwen3-1.7B`, `Qwen3.5-4B`, `Qwen4-35B-A3B`), GQA, RoPE, SwiGLU, Walsh-Hadamard 4-bit KV, Meta-TTT / Titans, RLVR |
-| アプリ・テスト | Python `ThreadingHTTPServer` + SSE, Vanilla HTML/CSS/JS, `pytest` (46/46 PASS), LaTeX (arXiv 形式) |
+| アプリ・テスト | Python `ThreadingHTTPServer` + SSE, Vanilla HTML/CSS/JS, `pytest` (91/91 PASS), LaTeX (arXiv 形式) |
 | 計算環境 | ローカル NVIDIA GeForce RTX 4070 (12GB VRAM) 1 枚 |

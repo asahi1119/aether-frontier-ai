@@ -593,7 +593,7 @@ async function refreshContinual() {
     `<div class="mem-item"><span>🧬 <b>${esc(s.name.split("/")[0])}</b><br><span style="color:var(--muted);font-size:11px">${s.rounds}R · 占有${Math.round(s.slot_occupancy*100)}% · ${s.adaptive_gate ? "適応ゲートON" : "固定"}</span></span></div>`
   ).join("");
   el.innerHTML = (sHtml || '<div style="color:var(--muted)">セッション未作成</div>') +
-    `<div style="margin-top:6px;font-size:11px;color:var(--green)">📥 L3定着待ちキュー: ${d.queue_count || 0}件</div>`;
+    `<div style="margin-top:6px;font-size:11px;color:var(--green)">📥 待機: ${d.queue_count || 0}件 · 🧠 L3定着済: ${d.archived_count || 0}件</div>`;
 }
 
 async function queueToL3() {
@@ -926,10 +926,19 @@ async function runSpatialPhotonAsk() {
     const res = await fetch("/api/vision/ask", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ image_base64: _spatialImageDataUrl, question: q }),
+      body: JSON.stringify({
+        image_base64: _spatialImageDataUrl,
+        question: q,
+        conversation_id: state.convId || "",
+        save_to_conversation: true,
+      }),
     }).then(r => r.json());
     if (!res.ok) throw new Error(res.error || "failed");
     box.innerHTML = `🎯 狙撃 [${esc((res.picked_cells||[]).join(","))}] (${res.total_visual_tokens}t · ${res.token_reduction_ratio}×削減)<br><strong>回答:</strong> ${esc(res.answer)}`;
+    if (res.conversation_id) {
+      await loadConversation(res.conversation_id);
+      await refreshConversations();
+    }
   } catch (err) {
     box.textContent = "❌ エラー: " + err;
   }

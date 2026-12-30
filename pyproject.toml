@@ -33,6 +33,7 @@ mini-llm-distill = "mini_llm.frontier.distill:main"
 mini-llm-app = "mini_llm.frontier.server:main"
 mini-llm-surgery = "mini_llm.surgery.cli:main"
 mini-llm-evolve = "mini_llm.surgery.evolve:main"
+mini-llm-cartridge = "mini_llm.frontier.cartridge_cli:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -40,6 +41,10 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mini_llm"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["checkpoints", "colab", "tools", "data", "paper", "archive", ".venv"]
 
 [tool.uv.sources]
 torch = [

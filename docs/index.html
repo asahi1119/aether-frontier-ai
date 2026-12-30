@@ -175,7 +175,7 @@
     <div class="pills">
       <span class="pill">Python 3.12 / PyTorch CUDA</span>
       <span class="pill">RTX 4070 (12GB VRAM)</span>
-      <span class="pill">51 / 51 Pytest PASS</span>
+      <span class="pill">91 / 91 Pytest PASS</span>
       <span class="pill">arXiv LaTeX Paper Ready</span>
       <span class="pill">Zero-Replay Continual Learning</span>
     </div>
@@ -320,12 +320,12 @@
       <p>未学習資料を劣化ゼロで即時参照（5/5 厳密一致・一般常識誤発火 0/50）。高解像度画像は再学習ゼロで 4K → ~470 tok へ圧縮。</p>
     </div>
     <div class="arch-box l2">
-      <h4>L2 · PHOTON-Pulse &amp; S²-Titans 短期脳</h4>
-      <p>推論中の驚き度に応じた動的マルチ解像度デコードと WHT <code>q4_0</code> KV キャッシュ、推論時 OOD 忘却 23.7× 削減の <code>S²-Slot</code> 短期記憶。</p>
+      <h4>L2 · PHOTON-Pulse &amp; PulseKV v2 (14.2×)</h4>
+      <p>推論中の驚き度に応じた動的マルチ解像度デコード、既存 LLM 向け再学習ゼロ 14.2× 圧縮の <code>PulseKV v2</code>、OOD 忘却 23.7× 削減の <code>S²-Slot</code> 短期記憶。</p>
     </div>
     <div class="arch-box l3">
-      <h4>L3 · S²-AdaptiveOrthoSlot 永続学習</h4>
-      <p>Web UI（<code>mini-llm-app</code>）から直前会話やルールを 1 クリックで学習キューへ予約し、Zero-Replay で重みへ永続統合。</p>
+      <h4>L3 · S²-AdaptiveOrthoSlot 永続学習 &amp; 自動想起</h4>
+      <p>Web UI（<code>mini-llm-app</code>）から 1 クリックで Zero-Replay 学習＆<code>.aether1b</code> 自動出力。<code>AetherNativeBackend</code> の自動着脱と <code>UniversalAgent</code> への自動想起注入まで直結。</p>
     </div>
   </div>
 

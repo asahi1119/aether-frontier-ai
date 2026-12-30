@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Iterator
 
 from mini_llm.frontier.backends import LLMBackend
+from mini_llm.frontier.l3_worker import retrieve_l3_knowledge_for_prompt
 from mini_llm.frontier.memory import MemoryStore
 from mini_llm.frontier.playbook import SelfEvolvingPlaybook
 from mini_llm.frontier.sandbox import extract_python_blocks, run_python_sandbox
@@ -109,7 +110,7 @@ class UniversalAgent:
         opus_mode: bool = False,
     ) -> str:
         sections = [
-            "あなたはローカル環境で動作する世界最高水準の万能AIアシスタント（Aether Frontier AI v2）です。",
+            "あなたはローカル環境で動作する世界最高水準の万能AIアシスタント（Aether Frontier AI v3）です。",
             "日常の相談・調査・文章作成・コーディング・数学・長文分析まで、誠実かつ簡潔で分かりやすい日本語で回答してください。",
             "重要な行動原則:",
             "1. 計算・アルゴリズム・コード検証は暗算に頼らず、積極的に `python_exec` / `python_verify` で実際に動かして確かめること。",
@@ -138,6 +139,18 @@ class UniversalAgent:
         if memories:
             mem_lines = "\n".join(f"- ({m.category}) {m.content}" for m in memories)
             sections.append(f"\n【あなたの長期記憶（ユーザーに関する既知の前提）】\n{mem_lines}")
+
+        # L3 S²-AdaptiveOrthoSlot 学習済み知識（Unified PHOTON L1 誤発火ゼロ検索）を自動注入
+        l3_hits = retrieve_l3_knowledge_for_prompt(self.workspace_root, user_message, top_k=4)
+        if l3_hits:
+            l3_lines = "\n".join(
+                f"- [{h['status']}/{h['label']}] Q: {h['q']} => A: {h['a']}"
+                for h in l3_hits
+            )
+            sections.append(
+                "\n【L3 S²-AdaptiveOrthoSlot 学習済み知識（Zero-Replay 永続記憶・最優先で正確に反映すること）】\n"
+                + l3_lines
+            )
 
         # Sleep-Time Compute + RSEA 非回帰ゲート通過済みの自己進化プレイブックを自動注入
         if self.playbook is not None:

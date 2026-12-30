@@ -26,6 +26,7 @@ from typing import Any
 import torch
 
 from mini_llm.frontier.cartridge import ContinualOrthoSlotSession
+from mini_llm.frontier.unified_photon import score_l1_lines
 
 
 def _load_queue(queue_path: Path) -> list[dict[str, Any]]:
@@ -43,6 +44,56 @@ def _load_queue(queue_path: Path) -> list[dict[str, Any]]:
         except Exception:
             continue
     return items
+
+
+def load_l3_knowledge_items(workspace_root: Path, *, include_pending: bool = True) -> list[dict[str, Any]]:
+    """L3 学習完了済み（archived）および任意で予約済み（pending）の QA 知識一覧を読み込む."""
+    app_dir = workspace_root / "data" / "app"
+    items: list[dict[str, Any]] = []
+    for it in _load_queue(app_dir / "continual_queue_archived.jsonl"):
+        row = dict(it)
+        row["status"] = "trained"
+        items.append(row)
+    if include_pending:
+        for it in _load_queue(app_dir / "continual_queue.jsonl"):
+            row = dict(it)
+            row["status"] = "queued"
+            items.append(row)
+    return items
+
+
+def retrieve_l3_knowledge_for_prompt(
+    workspace_root: Path,
+    query: str,
+    *,
+    top_k: int = 4,
+    min_score: float = 0.85,
+    include_pending: bool = True,
+) -> list[dict[str, Any]]:
+    """Unified PHOTON L1 厳密スコアラーで L3 永続記憶を検索し、関連度上位の知識を返す."""
+    items = load_l3_knowledge_items(workspace_root, include_pending=include_pending)
+    if not items:
+        return []
+    lines = [
+        f"[{it.get('label', 'l3')}] Q: {it['q']} -> A: {it['a']}"
+        for it in items
+    ]
+    hits = score_l1_lines(query, lines, top_k=top_k, min_score=min_score)
+    results: list[dict[str, Any]] = []
+    for h in hits:
+        idx = int(h["line_no"]) - 1
+        if 0 <= idx < len(items):
+            src = items[idx]
+            results.append(
+                {
+                    "q": str(src["q"]),
+                    "a": str(src["a"]),
+                    "label": str(src.get("label", "l3")),
+                    "status": str(src.get("status", "trained")),
+                    "score": float(h["score"]),
+                }
+            )
+    return results
 
 
 def _archive_queue(queue_path: Path, items: list[dict[str, Any]]) -> None:

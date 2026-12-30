@@ -40,11 +40,13 @@ from mini_llm.frontier.backends import (
 )
 from mini_llm.frontier.cartridge import CartridgeRegistry, ContinualOrthoSlotSession
 from mini_llm.frontier.council import CouncilBackend, detect_local_27b_gguf, detect_local_35b_moe_gguf
-from mini_llm.frontier.l3_worker import run_continual_queue_training
+from mini_llm.frontier.l3_worker import load_l3_knowledge_items, run_continual_queue_training
 from mini_llm.frontier.memory import ConversationStore, MemoryStore
+from mini_llm.frontier.native_backend import AetherNativeBackend
 from mini_llm.frontier.playbook import SelfEvolvingPlaybook
 from mini_llm.frontier.sandbox import run_python_sandbox
 from mini_llm.frontier.spatial_photon import QueryGuidedSpatialPhoton, SpatialPhotonEngine
+from mini_llm.frontier.tools import ToolRegistry
 
 WEB_INDEX_PATH = Path(__file__).resolve().parent / "web" / "index.html"
 
@@ -232,6 +234,18 @@ def list_available_models(base_dir: Path | None = None) -> list[dict]:
                 "has_lora": False,
             }
         )
+
+    models.append(
+        {
+            "id": "aether-native-1.7b",
+            "label": "🧪 Aether Native 統合脳 (L1 PHOTON × PulseKV v2 14.2× × L3 カートリッジ自動着脱)",
+            "backend": "native",
+            "quant": "fp16+wht_q4",
+            "dflash2": False,
+            "size_gib": 3.4,
+            "has_lora": False,
+        }
+    )
     return models
 
 
@@ -291,7 +305,36 @@ def instantiate_model_by_id(model_id: str, base_dir: Path | None = None) -> tupl
     if model_id == "mini-recurrent":
         p = ckpt / "mini_recurrent_titans" / "latest.pt"
         return MiniLLMBackend(checkpoint=str(p), kv_type="q4_0"), "MiniLLM-Recurrent-Titans (自作オリジナル)"
+    if model_id == "aether-native-1.7b":
+        return (
+            AetherNativeBackend(model_id="Qwen/Qwen3-1.7B", cartridge_dir=ckpt / "cartridges"),
+            "Aether Native 統合脳 (Qwen3-1.7B × PulseKV v2 × L3 カートリッジ自動着脱)",
+        )
     raise ValueError(f"未知のモデルIDです: {model_id}")
+
+
+def resolve_auto_backend(
+    workspace_root: Path,
+    *,
+    kv_type: str = "q4_0",
+) -> tuple[LLMBackend, str, str]:
+    """ローカルに存在する最良の資産を自動検出し、クラッシュゼロでバックエンドを起動する."""
+    avail_ids = [m["id"] for m in list_available_models(workspace_root)]
+    preferred_order = (
+        "aether-9b-q4km",
+        "aether-4b-q6k",
+        "photon-27b",
+        "mini-photon-pulse",
+        "mini-meta-s2-ja",
+        "mini-recurrent",
+        "aether-native-1.7b",
+    )
+    for mid in preferred_order:
+        if mid in avail_ids:
+            backend, label = instantiate_model_by_id(mid, workspace_root)
+            return backend, label, mid
+    backend, label = instantiate_model_by_id("aether-native-1.7b", workspace_root)
+    return backend, label, "aether-native-1.7b"
 
 
 def _detect_lan_ips() -> list[str]:
@@ -354,21 +397,31 @@ class AppState:
         self.memory_store = MemoryStore(base / "memories.json")
         self.conv_store = ConversationStore(base / "conversations")
         self.playbook = SelfEvolvingPlaybook(base / "playbook.json")
-        self.workspace_root = Path.cwd().resolve()
-        self.cartridge_registry = CartridgeRegistry(self.workspace_root / "checkpoints" / "cartridges")
+        self._workspace_root = Path.cwd().resolve()
+        self.cartridge_registry = CartridgeRegistry(self._workspace_root / "checkpoints" / "cartridges")
         # 起動時 Sleep-Time 初期化（軽量ファイル一覧＋既定ルールのみ、未登録時のみ実行）
         if not self.playbook.list_rules(status="active"):
             self.playbook.run_sleep_consolidation(
-                workspace_root=self.workspace_root,
+                workspace_root=self._workspace_root,
                 conversations_dir=base / "conversations",
             )
         self.agent = UniversalAgent(
             backend=backend,
             memory_store=self.memory_store,
-            workspace_root=self.workspace_root,
+            workspace_root=self._workspace_root,
             playbook=self.playbook,
         )
         self.infer_lock = threading.Lock()
+
+    @property
+    def workspace_root(self) -> Path:
+        return self._workspace_root
+
+    @workspace_root.setter
+    def workspace_root(self, value: Path | str) -> None:
+        self._workspace_root = Path(value).resolve()
+        self.agent.workspace_root = self._workspace_root
+        self.cartridge_registry = CartridgeRegistry(self._workspace_root / "checkpoints" / "cartridges")
 
 
 def make_handler(state: AppState):
@@ -512,9 +565,11 @@ def make_handler(state: AppState):
                             continue
 
                 state.cartridge_registry.refresh()
+                archived_items = load_l3_knowledge_items(state.workspace_root, include_pending=False)
                 self._send_json(
                     {
                         "queue_count": len(queue_items),
+                        "archived_count": len(archived_items),
                         "queue_recent": queue_items[-8:],
                         "sessions": sessions,
                         "cartridges_count": len(state.cartridge_registry.list_cartridges()),
@@ -672,7 +727,13 @@ def make_handler(state: AppState):
 
             if path == "/api/undo":
                 # Local Claude Code の直前 file_edit / file_write を 1 クリック復元
-                out = state.agent.tools.execute("file_undo", {})
+                undo_tools = ToolRegistry(
+                    memory_store=state.memory_store,
+                    workspace_root=state.workspace_root,
+                    enable_workspace=True,
+                    enable_workspace_edit=True,
+                )
+                out = undo_tools.execute("file_undo", {})
                 self._send_json({"ok": out.ok, "output": out.output})
                 return
 
@@ -744,13 +805,21 @@ def make_handler(state: AppState):
                     self._send_json({"error": f"Spatial PHOTON v2 エラー: {exc}"}, HTTPStatus.BAD_REQUEST)
                 return
 
+            if path == "/api/vision/unload":
+                with state.infer_lock:
+                    freed = QueryGuidedSpatialPhoton.unload_cached_qwen35()
+                self._send_json({"ok": True, "unloaded": freed})
+                return
+
             if path == "/api/vision/ask":
                 from PIL import Image
 
                 img_b64 = str(data.get("image_base64", "")).strip()
                 img_path_str = str(data.get("image_path", "")).strip()
                 question = str(data.get("question", "")).strip()
+                conv_id = str(data.get("conversation_id", "")).strip()
                 dry_run = bool(data.get("dry_run", False))
+                keep_loaded = bool(data.get("keep_loaded", False))
                 max_cells = max(1, min(3, int(data.get("max_cells", 2))))
                 if not question:
                     self._send_json({"error": "question は必須です"}, HTTPStatus.BAD_REQUEST)
@@ -776,22 +845,43 @@ def make_handler(state: AppState):
                         scout_img, scout_tok = v2.build_scout_image(img)
                         picked = v2.parse_scout_cells(str(data.get("cells_hint", "B3")), max_cells=max_cells)
                         _, rois, sniper_tok = v2.crop_sniper_cells(img, picked)
-                        self._send_json(
+                        res = {
+                            "ok": True,
+                            "dry_run": True,
+                            "question": question,
+                            "answer": f"[DryRun] Scout 狙撃セル: {', '.join(picked)} ({scout_tok + sniper_tok} visual tokens)",
+                            "picked_cells": picked,
+                            "scout_tokens": scout_tok,
+                            "sniper_tokens": sniper_tok,
+                            "total_visual_tokens": scout_tok + sniper_tok,
+                            "rois": [r.to_dict() for r in rois],
+                        }
+                    else:
+                        with state.infer_lock:
+                            res = v2.answer_with_qwen35(
+                                img,
+                                question,
+                                max_cells=max_cells,
+                                unload_after=(not keep_loaded),
+                            )
+
+                    # 会話履歴へ 4K 画像質問と狙撃回答を自動保存（conversation_id 指定または新規作成時）
+                    if conv_id or bool(data.get("save_to_conversation", False)):
+                        conv = state.conv_store.get(conv_id) if conv_id else None
+                        if conv is None:
+                            conv = state.conv_store.create(title=f"🖼️ {question[:24]}")
+                        cells_str = ", ".join(res.get("picked_cells") or [])
+                        ratio_str = f" · {res['token_reduction_ratio']}×省トークン" if res.get("token_reduction_ratio") else ""
+                        conv["messages"].append({"role": "user", "content": f"🖼️ [4K画像質問] {question}"})
+                        conv["messages"].append(
                             {
-                                "ok": True,
-                                "dry_run": True,
-                                "question": question,
-                                "picked_cells": picked,
-                                "scout_tokens": scout_tok,
-                                "sniper_tokens": sniper_tok,
-                                "total_visual_tokens": scout_tok + sniper_tok,
-                                "rois": [r.to_dict() for r in rois],
+                                "role": "assistant",
+                                "content": f"🎯 **Spatial PHOTON v2 狙撃** `[{cells_str}]` ({res.get('total_visual_tokens', 0)} tok{ratio_str})\n\n{res.get('answer', '')}",
+                                "elapsed_s": res.get("elapsed_s", 0.0),
                             }
                         )
-                        return
-
-                    with state.infer_lock:
-                        res = v2.answer_with_qwen35(img, question, max_cells=max_cells, unload_after=True)
+                        state.conv_store.save(conv)
+                        res["conversation_id"] = conv["id"]
                     self._send_json(res)
                 except Exception as exc:
                     self._send_json({"error": f"Spatial PHOTON v2 質問エラー: {exc}"}, HTTPStatus.BAD_REQUEST)
@@ -980,7 +1070,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="万能ローカルフロンティアAI Web アプリ（Aether Frontier AI）")
     parser.add_argument("--host", type=str, default="127.0.0.1", help="待受ホスト（0.0.0.0 でLAN内スマホからもアクセス可能）")
     parser.add_argument("--port", type=int, default=7860, help="ポート番号")
-    parser.add_argument("--backend", type=str, default="photon", choices=["photon", "qwopus", "aether-qwen35", "aether-gguf", "aether", "grafted", "openai", "mini"])
+    parser.add_argument("--backend", type=str, default="auto", choices=["auto", "photon", "native", "photon-pulse", "qwopus", "aether-qwen35", "aether-gguf", "aether", "grafted", "openai", "mini"])
     parser.add_argument("--aether-dir", type=str, default="checkpoints/Aether-8B-v2/lora_adapter", help="自己進化済み Aether-8B-v2 LoRA アダプタのパス")
     parser.add_argument("--aether-gguf", type=str, default=None, help="Aether-8B ベース GGUF のパス")
     parser.add_argument("--aether-lora-gguf", type=str, default="checkpoints/Aether-8B-v2/Aether-8B-v2-lora-f16.gguf", help="Aether-8B LoRA GGUF のパス")
@@ -1002,10 +1092,19 @@ def main() -> None:
     parser.add_argument("--open", dest="open_browser", action="store_true", help="起動時に自動でブラウザを開く")
     args = parser.parse_args()
 
-    if args.backend == "photon":
+    active_id = "aether-9b-q4km"
+    if args.backend == "auto":
+        backend, label, active_id = resolve_auto_backend(Path.cwd().resolve(), kv_type=args.kv_type)
+    elif args.backend == "native":
+        backend, label = instantiate_model_by_id("aether-native-1.7b", Path.cwd().resolve())
+        active_id = "aether-native-1.7b"
+    elif args.backend == "photon-pulse":
+        backend, label = instantiate_model_by_id("mini-photon-pulse", Path.cwd().resolve())
+        active_id = "mini-photon-pulse"
+    elif args.backend == "photon":
         assets = detect_local_photon_assets()
         bundle_name = (Path(args.photon_bundle).name if args.photon_bundle else (assets["photon_bundle"].name if assets["photon_bundle"] else "PHOTON"))
-        backend: LLMBackend = PhotonBackend(
+        backend = PhotonBackend(
             worker=args.worker,
             photon_bundle=args.photon_bundle,
             context=args.context,
@@ -1014,6 +1113,7 @@ def main() -> None:
             device=args.device,
         )
         label = f"{bundle_name} (PHOTON {args.kv_type})"
+        active_id = "photon-27b"
     elif args.backend == "qwopus":
         model_p = Path(args.aether_gguf) if args.aether_gguf else Path("checkpoints/Qwopus3.5-9B-v3/Qwopus3.5-9B-v3.Q4_K_M.gguf")
         lora_p = Path(args.aether_lora_gguf) if args.aether_lora_gguf != "checkpoints/Aether-8B-v2/Aether-8B-v2-lora-f16.gguf" else None
@@ -1062,11 +1162,8 @@ def main() -> None:
         backend = MiniLLMBackend(checkpoint=args.checkpoint, kv_type=args.kv_type)
         label = f"MiniLLM ({Path(args.checkpoint).parent.name})"
 
-    active_id = "aether-9b-q4km"
     if args.backend == "aether-qwen35":
         active_id = "aether-9b-dflash2" if args.dflash2 else ("aether-9b-iq3m" if args.quant == "iq3m" else "aether-9b-q4km")
-    elif args.backend == "photon":
-        active_id = "photon-27b"
     elif args.backend == "mini":
         active_id = "mini-recurrent"
 
