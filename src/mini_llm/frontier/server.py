@@ -43,8 +43,10 @@ from mini_llm.frontier.council import CouncilBackend, detect_local_27b_gguf, det
 from mini_llm.frontier.l3_worker import load_l3_knowledge_items, run_continual_queue_training
 from mini_llm.frontier.memory import ConversationStore, MemoryStore
 from mini_llm.frontier.native_backend import AetherNativeBackend
+from mini_llm.frontier.overdrive import StrataOverdriveSolver
 from mini_llm.frontier.playbook import SelfEvolvingPlaybook
 from mini_llm.frontier.sandbox import run_python_sandbox
+from mini_llm.frontier.sleep_evolution import SleepEvolutionEngine
 from mini_llm.frontier.spatial_photon import QueryGuidedSpatialPhoton, SpatialPhotonEngine
 from mini_llm.frontier.strata_backend import (
     StrataBackend,
@@ -214,6 +216,20 @@ def list_available_models(base_dir: Path | None = None) -> list[dict]:
             }
         )
 
+    mini_titan = ckpt / "aether_titan_v4" / "latest.pt"
+    if mini_titan.is_file():
+        models.append(
+            {
+                "id": "aether-titan-v4",
+                "label": "🔥 自作 Aether-Titan-v4 全部盛り脳 (mHC × Engram × MIRAS-S² × WHT q4_0)",
+                "backend": "mini",
+                "quant": "q4_0",
+                "dflash2": False,
+                "size_gib": round(mini_titan.stat().st_size / (1024**3), 3),
+                "has_lora": False,
+            }
+        )
+
     mini_pulse = ckpt / "photon_pulse_ja" / "latest.pt"
     if mini_pulse.is_file():
         models.append(
@@ -334,6 +350,9 @@ def instantiate_model_by_id(model_id: str, base_dir: Path | None = None) -> tupl
         assets = detect_local_photon_assets()
         pb = Path(assets["photon_bundle"]) if assets.get("photon_bundle") else Path("PHOTON")
         return PhotonBackend(context=16384, exact_tokens=4096, kv_type="q4_0", device="cuda"), f"{pb.name} (PHOTON q4_0)"
+    if model_id == "aether-titan-v4":
+        p = ckpt / "aether_titan_v4" / "latest.pt"
+        return MiniLLMBackend(checkpoint=str(p), kv_type="q4_0"), "Aether-Titan-v4 (mHC × Engram × MIRAS-S²-Titans × q4_0)"
     if model_id == "mini-photon-pulse":
         p = ckpt / "photon_pulse_ja" / "latest.pt"
         return PhotonPulseBackend(checkpoint=str(p), kv_type="q4_0"), "PHOTON-Pulse + S²-Titans (自作動的マルチ解像度脳)"
@@ -623,6 +642,41 @@ def make_handler(state: AppState):
                 self._send_json(st)
                 return
 
+            if path == "/api/sleep-evolve/status":
+                eng = SleepEvolutionEngine(state.workspace_root)
+                self._send_json(eng.get_status())
+                return
+
+            if path == "/api/cockpit/telemetry":
+                gpu = _query_gpu_status()
+                state.cartridge_registry.refresh()
+                l3_items = load_l3_knowledge_items(state.workspace_root, include_pending=False)
+                sleep_st = SleepEvolutionEngine(state.workspace_root).get_status()
+                strata_active = isinstance(state.backend, StrataBackend)
+                titan_ready = (state.workspace_root / "checkpoints" / "aether_titan_v4" / "latest.pt").is_file()
+                self._send_json(
+                    {
+                        "version": "v5.0-overdrive",
+                        "active_model_id": state.active_model_id,
+                        "active_label": state.backend_label,
+                        "gpu": gpu,
+                        "strata_active": strata_active,
+                        "titan_v4_ready": titan_ready,
+                        "l3_trained_count": len(l3_items),
+                        "cartridges_count": len(state.cartridge_registry.list_cartridges()),
+                        "sleep_evolution": sleep_st,
+                        "theories": [
+                            {"id": "mHC", "active": True},
+                            {"id": "Engram", "active": True},
+                            {"id": "MIRAS", "active": True},
+                            {"id": "EAT+MTI", "active": True},
+                            {"id": "PulseKV", "active": True},
+                            {"id": "Strata-Ortho", "active": True},
+                        ],
+                    }
+                )
+                return
+
             if path == "/api/photon/extensions":
                 hier_ckpt = state.workspace_root / "checkpoints" / "Photon-Hierarchical-MiniLLM" / "photon_hier_s2_latest.pt"
                 pulse_ckpt = state.workspace_root / "checkpoints" / "Photon-Pulse-Invention" / "photon_pulse_latest.pt"
@@ -732,6 +786,70 @@ def make_handler(state: AppState):
                     conversations_dir=state.conv_store.root,
                 )
                 self._send_json(summary)
+                return
+
+            if path == "/api/sleep-evolve/run":
+                mode = str(data.get("mode", "fast_session")).strip() or "fast_session"
+                if mode not in ("fast_session", "hf_1.7b"):
+                    self._send_json({"ok": False, "error": f"不正な mode です: {mode}"}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    with state.infer_lock:
+                        eng = SleepEvolutionEngine(state.workspace_root)
+                        res = eng.run_sleep_cycle(mode=mode)
+                        state.cartridge_registry.refresh()
+                    code = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
+                    self._send_json(res, code)
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": f"睡眠進化エラー: {exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+
+            if path == "/api/overdrive/solve":
+                problem = str(data.get("problem", "")).strip()
+                if not problem:
+                    self._send_json({"ok": False, "error": "problem は必須です"}, HTTPStatus.BAD_REQUEST)
+                    return
+                max_repairs = max(0, min(5, int(data.get("max_repairs", 3))))
+                problem_id = str(data.get("problem_id", "web_overdrive")).strip() or "web_overdrive"
+                conv_id = str(data.get("conversation_id", "")).strip()
+                ext_test = str(data.get("external_test", "")).strip() or None
+                use_oracle = bool(data.get("use_external_as_oracle", False))
+                try:
+                    with state.infer_lock:
+                        solver = StrataOverdriveSolver(
+                            state.backend,
+                            max_repairs=max_repairs,
+                            sleep_workspace=state.workspace_root,
+                        )
+                        od = solver.solve(
+                            problem,
+                            external_test=ext_test,
+                            problem_id=problem_id,
+                            use_external_as_oracle=use_oracle,
+                        )
+                    payload = {"ok": True, **od.to_dict()}
+                    if conv_id or bool(data.get("save_to_conversation", False)):
+                        conv = state.conv_store.get(conv_id) if conv_id else None
+                        if conv is None:
+                            conv = state.conv_store.create(title=f"⚡ {problem[:22]}")
+                        conv["messages"].append({"role": "user", "content": f"⚡ [Overdrive 自己修復] {problem}"})
+                        badge = "✅ 自己テスト全通過" if od.self_tests_passed else "⚠️ 部分通過"
+                        sleep_note = " · 💤 睡眠進化キュー自動登録済" if od.recorded_to_sleep else ""
+                        conv["messages"].append(
+                            {
+                                "role": "assistant",
+                                "content": (
+                                    f"⚡ **Overdrive 完了** ({badge} · 修復 {od.repairs_used} 回 · {od.total_elapsed_s}s{sleep_note})\n\n"
+                                    f"```python\n{od.code}\n```"
+                                ),
+                                "elapsed_s": od.total_elapsed_s,
+                            }
+                        )
+                        state.conv_store.save(conv)
+                        payload["conversation_id"] = conv["id"]
+                    self._send_json(payload)
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": f"Overdrive エラー: {exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
 
             if path == "/api/strata/connect":

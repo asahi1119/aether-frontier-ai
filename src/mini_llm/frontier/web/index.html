@@ -114,6 +114,19 @@
   }
   .model-select option { background: var(--bg-elev); color: var(--text); }
 
+  .cockpit-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 6px 18px; border-bottom: 1px solid var(--border);
+    background: linear-gradient(90deg, rgba(124,156,255,0.08), rgba(61,220,151,0.06));
+    font-size: 11px; font-family: var(--mono);
+  }
+  .cockpit-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .vram-track { width: 88px; height: 7px; background: var(--bg); border: 1px solid var(--border); border-radius: 999px; overflow: hidden; display: inline-block; vertical-align: middle; }
+  .vram-fill { height: 100%; background: var(--green); transition: width 0.3s; }
+  .theory-chip { padding: 2px 6px; border-radius: 6px; background: rgba(124,156,255,0.14); color: var(--accent); border: 1px solid rgba(124,156,255,0.3); font-size: 10.5px; }
+  .cockpit-btn { padding: 2px 8px; border-radius: 6px; border: 1px solid rgba(61,220,151,0.45); background: var(--green-soft); color: var(--green); cursor: pointer; font-family: var(--mono); font-size: 11px; }
+  .cockpit-btn:hover { filter: brightness(1.15); }
+
   .drop-overlay {
     display: none; position: fixed; inset: 0; z-index: 80;
     background: rgba(15,17,23,0.82); border: 2px dashed var(--accent);
@@ -269,6 +282,18 @@
       </div>
     </header>
 
+    <div class="cockpit-bar" id="cockpitBar">
+      <div class="cockpit-group">
+        <span style="color:var(--accent);font-weight:700">⚡ v5.0 COCKPIT</span>
+        <span>VRAM <span class="vram-track"><span class="vram-fill" id="vramFill" style="width:12%"></span></span> <span id="vramPct">--%</span></span>
+        <span id="cockpitL3" style="color:var(--green)">L3記憶: -- · 睡眠待機: --</span>
+      </div>
+      <div class="cockpit-group">
+        <span id="theoryChips"></span>
+        <button class="cockpit-btn" onclick="runSleepEvolution()" title="失敗から学んだ検証済み教訓を L3 へゼロ忘却焼き込み">💤 睡眠進化</button>
+      </div>
+    </div>
+
     <section class="chat-scroll" id="chatScroll">
       <div class="chat-inner" id="chatInner"></div>
     </section>
@@ -286,6 +311,7 @@
           <button class="toggle on" id="pyToggle" onclick="toggleFlag('py')">🐍 Python検算: ON</button>
           <button class="toggle" id="wsToggle" onclick="toggleFlag('ws')">📁 ワークスペース読取: OFF</button>
           <button class="toggle" id="wsEditToggle" onclick="toggleFlag('wsEdit')">✏️ 編集/テスト: OFF</button>
+          <button class="toggle" id="odToggle" onclick="toggleFlag('overdrive')">⚡ Overdrive自己修復: OFF</button>
         </div>
         <div class="input-row">
           <textarea id="promptInput" rows="1" placeholder="何でも聞いてください（Enterで送信 / Shift+Enterで改行）" onkeydown="onInputKey(event)" oninput="autoResize(this)"></textarea>
@@ -304,6 +330,7 @@ const state = {
   enablePython: true,
   enableWorkspace: false,
   enableWorkspaceEdit: false,
+  enableOverdrive: false,
   busy: false,
   messages: [],
   documents: [],
@@ -457,6 +484,11 @@ function toggleFlag(kind) {
     b.classList.toggle("on", state.enableWorkspaceEdit);
     b.textContent = `✏️ 編集/テスト: ${state.enableWorkspaceEdit ? "ON" : "OFF"}`;
     if (state.enableWorkspaceEdit && !state.enableWorkspace) toggleFlag("ws");
+  } else if (kind === "overdrive") {
+    state.enableOverdrive = !state.enableOverdrive;
+    const b = document.getElementById("odToggle");
+    b.classList.toggle("on", state.enableOverdrive);
+    b.textContent = `⚡ Overdrive自己修復: ${state.enableOverdrive ? "ON" : "OFF"}`;
   } else {
     state.enablePython = !state.enablePython;
     const b = document.getElementById("pyToggle");
@@ -777,6 +809,41 @@ async function sendMessage() {
   inp.value = "";
   autoResize(inp);
 
+  if (state.enableOverdrive) {
+    state.messages.push({ role: "user", content: "⚡ [Overdrive] " + text });
+    renderChat();
+    const innerOd = document.getElementById("chatInner");
+    const waitDiv = document.createElement("div");
+    waitDiv.className = "msg assistant";
+    waitDiv.innerHTML = `<div class="msg-bubble"><div class="status-line">⚡ Overdrive 敵対的テスト合成＋Traceback 自己修復ループ実行中...</div></div>`;
+    innerOd.appendChild(waitDiv);
+    scrollToBottom();
+    try {
+      const od = await fetch("/api/overdrive/solve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          problem: text,
+          max_repairs: 3,
+          conversation_id: state.convId || "",
+          save_to_conversation: true,
+        }),
+      }).then(r => r.json());
+      if (!od.ok) throw new Error(od.error || "failed");
+      if (od.conversation_id) {
+        await loadConversation(od.conversation_id);
+        await refreshConversations();
+      }
+      await refreshCockpit();
+    } catch (err) {
+      waitDiv.innerHTML = `<div class="msg-bubble"><div class="status-line">❌ Overdrive エラー: ${esc(err.message)}</div></div>`;
+    } finally {
+      state.busy = false;
+      document.getElementById("sendBtn").disabled = false;
+    }
+    return;
+  }
+
   state.messages.push({ role: "user", content: text });
   renderChat();
 
@@ -994,8 +1061,46 @@ async function connectStrata() {
   }
 }
 
+async function refreshCockpit() {
+  try {
+    const t = await fetch("/api/cockpit/telemetry").then(r => r.json());
+    const g = t.gpu || {};
+    const pct = g.total_mib ? Math.min(100, Math.round((g.used_mib / g.total_mib) * 100)) : 0;
+    const fill = document.getElementById("vramFill");
+    if (fill) {
+      fill.style.width = pct + "%";
+      fill.style.background = pct >= 88 ? "var(--red)" : (pct >= 65 ? "var(--amber)" : "var(--green)");
+    }
+    const vp = document.getElementById("vramPct");
+    if (vp) vp.textContent = g.total_mib ? `${pct}% (${(g.used_mib/1024).toFixed(1)}/${(g.total_mib/1024).toFixed(1)}GB)` : "CPU";
+    const se = t.sleep_evolution || {};
+    const l3 = document.getElementById("cockpitL3");
+    if (l3) l3.textContent = `L3記憶:${t.l3_trained_count||0} · カートリッジ:${t.cartridges_count||0} · 睡眠待機:${se.pending_lessons||0}`;
+    const chips = document.getElementById("theoryChips");
+    if (chips) chips.innerHTML = (t.theories || []).map(x => `<span class="theory-chip">${esc(x.id)}</span>`).join("");
+  } catch (e) {}
+}
+
+async function runSleepEvolution() {
+  const l3 = document.getElementById("cockpitL3");
+  if (l3) l3.textContent = "💤 睡眠自己進化中（非回帰検証 → L3焼き込み）...";
+  try {
+    const res = await fetch("/api/sleep-evolve/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "fast_session" }),
+    }).then(r => r.json());
+    if (!res.ok) throw new Error(res.error || "no pending lessons");
+    if (l3) l3.textContent = `✅ 睡眠進化完了 (${res.verified}件焼き込み · 衝突率 ${res.collision_rate})`;
+    await Promise.all([refreshContinual(), refreshCockpit()]);
+  } catch (err) {
+    if (l3) l3.textContent = "💤 " + err.message;
+    setTimeout(refreshCockpit, 2500);
+  }
+}
+
 (async function init() {
-  await Promise.all([refreshStatus(), refreshModels(), refreshConversations(), refreshMemories(), refreshPlaybook(), refreshContinual(), refreshStrata()]);
+  await Promise.all([refreshStatus(), refreshModels(), refreshConversations(), refreshMemories(), refreshPlaybook(), refreshContinual(), refreshStrata(), refreshCockpit()]);
   renderChat();
 })();
 </script>
