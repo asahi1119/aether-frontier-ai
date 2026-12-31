@@ -175,17 +175,25 @@ class NeuralMemory(nn.Module):
             self.gate_proj.bias.copy_(torch.tensor([-3.0, 0.0, 0.0]))
 
         # Fast Weights の学習可能な初期値（メタ学習される初期記憶状態）
-        self.init_w1 = nn.Parameter(torch.randn(d_model, self.d_mem) * (0.02))
-        self.init_w2 = nn.Parameter(torch.randn(self.d_mem, d_model) * (0.02))
+        # 小さすぎる 0.02 初期化だと d_w1 = k^T (err @ w2^T) が極小化して 1 チャンク記憶が効かないため、
+        # Xavier 準拠の適度な初期スケールで Fast Weight 勾配を健全に保つ。
+        w1_std = 0.5 / (d_model ** 0.5)
+        w2_std = 0.5 / (self.d_mem ** 0.5)
+        self.init_w1 = nn.Parameter(torch.randn(d_model, self.d_mem) * w1_std)
+        self.init_w2 = nn.Parameter(torch.randn(self.d_mem, d_model) * w2_std)
 
-        # 残差出力への混合スケール（0近くから始めて既存の Transformer を安定させる）
-        self.mix_scale = nn.Parameter(torch.tensor(0.1))
+        # 残差出力への混合スケール（初期 0.25 から始めて学習で自動調整）
+        self.mix_scale = nn.Parameter(torch.tensor(0.25))
         self.dropout = nn.Dropout(dropout)
 
-    def create_state(self, batch_size: int, device: torch.device, dtype: torch.dtype) -> LayerMemoryState:
+    def create_state(self, batch_size: int, device: torch.device, dtype: torch.dtype, *, differentiable: bool = False) -> LayerMemoryState:
         """新しい会話・文書処理セッション用に初期 Fast Weights を複製する."""
-        w1 = self.init_w1.detach().to(device=device, dtype=torch.float32).unsqueeze(0).expand(batch_size, -1, -1).clone()
-        w2 = self.init_w2.detach().to(device=device, dtype=torch.float32).unsqueeze(0).expand(batch_size, -1, -1).clone()
+        if differentiable:
+            w1 = self.init_w1.to(device=device, dtype=torch.float32).unsqueeze(0).expand(batch_size, -1, -1)
+            w2 = self.init_w2.to(device=device, dtype=torch.float32).unsqueeze(0).expand(batch_size, -1, -1)
+        else:
+            w1 = self.init_w1.detach().to(device=device, dtype=torch.float32).unsqueeze(0).expand(batch_size, -1, -1).clone()
+            w2 = self.init_w2.detach().to(device=device, dtype=torch.float32).unsqueeze(0).expand(batch_size, -1, -1).clone()
         use_slots = self.memory_mode == "s2_slot"
         return LayerMemoryState(
             w1=w1,
@@ -211,8 +219,13 @@ class NeuralMemory(nn.Module):
         v: torch.Tensor,
         w1: torch.Tensor,
         w2: torch.Tensor,
+        theta_tok: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, float, float]:
-        """自己教師あり連想記憶損失（L2 または MIRAS Huber 頑健損失）の解析的勾配 (dW1, dW2) を計算する."""
+        """自己教師あり連想記憶損失（L2 または MIRAS Huber 頑健損失）の解析的勾配 (dW1, dW2) を計算する.
+
+        `theta_tok` (B, T, 1) が与えられた場合、トークン単位の選択的書き込みゲートを適用し、
+        無関係なフィラートークンを抑えて重要情報のみ Fast Weights へ書き込む。
+        """
         pred, z, sig = self._memory_forward(k, w1, w2)
         h = z * sig
         # (B, T, d_model)
@@ -225,9 +238,12 @@ class NeuralMemory(nn.Module):
         norm_factor = float(k.size(1) * self.d_model)
         loss_val = float((loss_elem.sum() / max(1.0, k.size(0) * norm_factor)).item())
 
-        # 自己教師あり記憶損失の勾配（チャンク長に依存せず安定した更新幅になるよう平均化）
-        # d_pred は (B, T, d_model)
-        d_pred = err_grad / float(max(1, k.size(1)))
+        # トークン単位の選択的書き込みゲート (B, T, 1) を適用
+        scale_t = float(max(1, k.size(1))) ** 0.5
+        if theta_tok is not None:
+            d_pred = (err_grad * theta_tok) / scale_t
+        else:
+            d_pred = err_grad / scale_t
         d_w2 = torch.bmm(h.transpose(1, 2), d_pred)  # (B, d_mem, d_model)
 
         d_h = torch.bmm(d_pred, w2.transpose(1, 2))  # (B, T, d_mem)
@@ -236,33 +252,35 @@ class NeuralMemory(nn.Module):
         d_z = d_h * silu_grad
         d_w1 = torch.bmm(k.transpose(1, 2), d_z)  # (B, d_model, d_mem)
 
-        # 各バッチごとに RMS 正規化しつつ暴走を防ぐ（長文チャンクでも確実に記憶損失が下がる）
+        # 暴走防止のノルム上限クリップ（微小勾配を殺さず、過大スパイクだけ抑制）
         g1_norm = d_w1.flatten(1).norm(dim=-1, keepdim=True).unsqueeze(-1).clamp(min=1e-6)
         g2_norm = d_w2.flatten(1).norm(dim=-1, keepdim=True).unsqueeze(-1).clamp(min=1e-6)
         surprise = float((g1_norm.mean() + g2_norm.mean()).item())
-        d_w1 = d_w1 / g1_norm * g1_norm.clamp(max=1.0)
-        d_w2 = d_w2 / g2_norm * g2_norm.clamp(max=1.0)
+        d_w1 = d_w1 * (g1_norm.clamp(max=2.0) / g1_norm)
+        d_w2 = d_w2 * (g2_norm.clamp(max=2.0) / g2_norm)
         return d_w1, d_w2, loss_val, surprise
 
     def memorize(self, x: torch.Tensor, state: LayerMemoryState) -> tuple[float, float]:
-        """推論時（Test-Time）に x から驚き度を計算し、state の Fast Weights を更新する."""
+        """推論時（Test-Time）に x から驚き度を計算し、トークン単位選択的ゲートで Fast Weights を更新する."""
         with torch.no_grad():
             k = F.normalize(self.k_proj(x).float(), dim=-1)
             v = self.v_proj(x).float()
 
-            gates = torch.sigmoid(self.gate_proj(x.mean(dim=1)).float())  # (B, 3)
-            alpha = gates[:, 0:1].unsqueeze(-1) * 0.05  # 緩やかな忘却率 [0, 0.05]
-            eta = gates[:, 1:2].unsqueeze(-1) * 0.6  # 驚きモメンタム [0, 0.6]
-            # 記憶損失を確実に減らせる実効ステップ幅
-            theta = gates[:, 2:3].unsqueeze(-1) * self.base_lr
+            # トークン単位ゲート (B, T, 3): 忘却 alpha / モメンタム eta はチャンク平均、書き込み強度 theta_tok はトークン別！
+            gates_tok = torch.sigmoid(self.gate_proj(x).float())  # (B, T, 3)
+            alpha = gates_tok[:, :, 0].mean(dim=1, keepdim=True).unsqueeze(-1) * 0.05
+            eta = gates_tok[:, :, 1].mean(dim=1, keepdim=True).unsqueeze(-1) * 0.6
+            theta_tok = gates_tok[:, :, 2:3] * self.base_lr  # (B, T, 1)
 
-            d_w1, d_w2, loss_val, surprise = self._compute_mem_loss_and_grads(k, v, state.w1, state.w2)
+            d_w1, d_w2, loss_val, surprise = self._compute_mem_loss_and_grads(
+                k, v, state.w1, state.w2, theta_tok=theta_tok
+            )
 
             # Titans 更新則:
-            # S_t = eta * S_{t-1} - theta * grad
+            # S_t = eta * S_{t-1} - dW (dW にトークン別 theta_tok が統合済み)
             # W_t = (1 - alpha) * W_{t-1} + S_t
-            state.s1.mul_(eta).add_(d_w1 * (-theta))
-            state.s2.mul_(eta).add_(d_w2 * (-theta))
+            state.s1.mul_(eta).add_(d_w1, alpha=-1.0)
+            state.s2.mul_(eta).add_(d_w2, alpha=-1.0)
 
             if self.memory_mode == "dense":
                 upd1, upd2 = state.s1, state.s2
@@ -289,19 +307,29 @@ class NeuralMemory(nn.Module):
                     iso_norm=True,
                 )
                 if self.memory_mode == "s2_slot":
-                    # 既占有スロットは減衰させずに保護し、新スロットに書き込む
-                    if state.slot_mask1 is not None:
-                        decay1 = torch.where(state.slot_mask1, torch.ones_like(state.w1), 1.0 - alpha)
-                        state.w1.mul_(decay1).add_(upd1)
-                        state.slot_mask1 |= m1
-                    else:
-                        state.w1.mul_(1.0 - alpha).add_(upd1)
-                    if state.slot_mask2 is not None:
-                        decay2 = torch.where(state.slot_mask2, torch.ones_like(state.w2), 1.0 - alpha)
-                        state.w2.mul_(decay2).add_(upd2)
-                        state.slot_mask2 |= m2
-                    else:
-                        state.w2.mul_(1.0 - alpha).add_(upd2)
+                    # 既占有スロットにも穏やかな長期減衰 (alpha * 0.1) を残して ±1.5 張り付きを防止し、
+                    # 占有率が 85% を超えたら絶対値が小さい弱スロット下位 25% を自動解放して循環利用する。
+                    for w_attr, m_attr, upd, new_m in (
+                        ("w1", "slot_mask1", upd1, m1),
+                        ("w2", "slot_mask2", upd2, m2),
+                    ):
+                        w_cur = getattr(state, w_attr)
+                        s_mask = getattr(state, m_attr)
+                        if s_mask is not None:
+                            occ = float(s_mask.float().mean().item())
+                            if occ >= 0.85:
+                                # 既占有のうち重み絶対値が小さい下位 25% を解放して新記憶の空きを作る
+                                flat_abs = torch.where(s_mask, w_cur.abs(), torch.full_like(w_cur, float("inf"))).flatten(1)
+                                n_occ = int(s_mask[0].sum().item())
+                                k_rel = max(1, int(n_occ * 0.25))
+                                rel_thresh = torch.topk(flat_abs, k_rel, dim=1, largest=False, sorted=False).values.max(dim=1).values
+                                release = s_mask & (w_cur.abs() <= rel_thresh.view(-1, 1, 1))
+                                s_mask &= ~release
+                            decay = torch.where(s_mask, 1.0 - alpha * 0.1, 1.0 - alpha)
+                            w_cur.mul_(decay).add_(upd)
+                            s_mask |= new_m
+                        else:
+                            w_cur.mul_(1.0 - alpha).add_(upd)
                 else:
                     state.w1.mul_(1.0 - alpha).add_(upd1)
                     state.w2.mul_(1.0 - alpha).add_(upd2)
@@ -333,6 +361,8 @@ class NeuralMemory(nn.Module):
         chunk_size = (seq_len + n_chunks - 1) // n_chunks
         w1 = self.init_w1.float().unsqueeze(0).expand(bsz, -1, -1)
         w2 = self.init_w2.float().unsqueeze(0).expand(bsz, -1, -1)
+        s1 = torch.zeros_like(w1)
+        s2 = torch.zeros_like(w2)
         outs: list[torch.Tensor] = []
 
         for start in range(0, seq_len, chunk_size):
@@ -344,47 +374,64 @@ class NeuralMemory(nn.Module):
             if start + chunk_size >= seq_len:
                 break
 
-            # 微分可能なオンライン記憶ステップ（k_proj, v_proj, gate_proj に勾配を流す）
-            kc = F.normalize(self.k_proj(xc).float(), dim=-1)
-            vc = self.v_proj(xc).float()
-            gates = torch.sigmoid(self.gate_proj(xc.mean(dim=1)).float())
-            alpha = gates[:, 0:1].unsqueeze(-1) * 0.05
-            theta = gates[:, 2:3].unsqueeze(-1) * self.base_lr
-
-            pred, z, sig = self._memory_forward(kc, w1, w2)
-            h = z * sig
-            _, err_grad = miras_attentional_bias_loss_and_grad(
-                pred - vc,
-                bias_type=self.attentional_bias,
-                huber_delta=self.miras_huber_delta,
-            )
-            d_pred = err_grad / float(max(1, kc.size(1)))
-            d_w2 = torch.bmm(h.transpose(1, 2), d_pred)
-            d_h = torch.bmm(d_pred, w2.transpose(1, 2))
-            d_z = d_h * (sig * (1.0 + z * (1.0 - sig)))
-            d_w1 = torch.bmm(kc.transpose(1, 2), d_z)
-
-            g1_norm = d_w1.flatten(1).norm(dim=-1, keepdim=True).unsqueeze(-1).clamp(min=1e-6)
-            g2_norm = d_w2.flatten(1).norm(dim=-1, keepdim=True).unsqueeze(-1).clamp(min=1e-6)
-            d_w1 = d_w1 / g1_norm * g1_norm.clamp(max=1.0)
-            d_w2 = d_w2 / g2_norm * g2_norm.clamp(max=1.0)
-
-            # S^2-Sparse/Ternary/Slot モードでは学習中も上位 keep_frac の座標スパース更新を模倣（STE）
-            if self.memory_mode != "dense" and self.s2_keep_frac < 1.0:
-                with torch.no_grad():
-                    k1 = max(1, int(self.s2_keep_frac * d_w1[0].numel()))
-                    th1 = torch.topk(d_w1.abs().flatten(1), k1, dim=1, largest=True, sorted=False).values.min(dim=1).values
-                    m1 = (d_w1.abs() >= th1.view(bsz, 1, 1).clamp(min=1e-12)).float()
-                    k2 = max(1, int(self.s2_keep_frac * d_w2[0].numel()))
-                    th2 = torch.topk(d_w2.abs().flatten(1), k2, dim=1, largest=True, sorted=False).values.min(dim=1).values
-                    m2 = (d_w2.abs() >= th2.view(bsz, 1, 1).clamp(min=1e-12)).float()
-                d_w1 = d_w1 * m1
-                d_w2 = d_w2 * m2
-
-            w1 = ((1.0 - alpha) * w1 - theta * d_w1).clamp(-1.5, 1.5)
-            w2 = ((1.0 - alpha) * w2 - theta * d_w2).clamp(-1.5, 1.5)
+            # 推論時 memorize() と同一のトークン単位選択的書き込み＋モメンタム付き Titans 更新則
+            w1, w2, s1, s2 = self.differentiable_memorize_step(xc, w1, w2, s1, s2)
 
         return torch.cat(outs, dim=1)
+
+    def differentiable_memorize_step(
+        self,
+        x: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        s1: torch.Tensor,
+        s2: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """チャンク跨ぎ Meta-TTT 学習用の 1 ステップ微分可能 Fast-Weight 更新（トークン単位選択的ゲート）."""
+        bsz = x.size(0)
+        kc = F.normalize(self.k_proj(x).float(), dim=-1)
+        vc = self.v_proj(x).float()
+        gates_tok = torch.sigmoid(self.gate_proj(x).float())  # (B, T, 3)
+        alpha = gates_tok[:, :, 0].mean(dim=1, keepdim=True).unsqueeze(-1) * 0.05
+        eta = gates_tok[:, :, 1].mean(dim=1, keepdim=True).unsqueeze(-1) * 0.6
+        theta_tok = gates_tok[:, :, 2:3] * self.base_lr  # (B, T, 1)
+
+        pred, z, sig = self._memory_forward(kc, w1, w2)
+        h = z * sig
+        _, err_grad = miras_attentional_bias_loss_and_grad(
+            pred - vc,
+            bias_type=self.attentional_bias,
+            huber_delta=self.miras_huber_delta,
+        )
+        d_pred = (err_grad * theta_tok) / (float(max(1, kc.size(1))) ** 0.5)
+        d_w2 = torch.bmm(h.transpose(1, 2), d_pred)
+        d_h = torch.bmm(d_pred, w2.transpose(1, 2))
+        d_z = d_h * (sig * (1.0 + z * (1.0 - sig)))
+        d_w1 = torch.bmm(kc.transpose(1, 2), d_z)
+
+        g1_norm = d_w1.flatten(1).norm(dim=-1, keepdim=True).unsqueeze(-1).clamp(min=1e-6)
+        g2_norm = d_w2.flatten(1).norm(dim=-1, keepdim=True).unsqueeze(-1).clamp(min=1e-6)
+        d_w1 = d_w1 * (g1_norm.clamp(max=2.0) / g1_norm)
+        d_w2 = d_w2 * (g2_norm.clamp(max=2.0) / g2_norm)
+
+        s1_new = eta * s1 - d_w1
+        s2_new = eta * s2 - d_w2
+
+        if self.memory_mode != "dense" and self.s2_keep_frac < 1.0:
+            with torch.no_grad():
+                k1 = max(1, int(self.s2_keep_frac * s1_new[0].numel()))
+                th1 = torch.topk(s1_new.abs().flatten(1), k1, dim=1, largest=True, sorted=False).values.min(dim=1).values
+                m1 = (s1_new.abs() >= th1.view(bsz, 1, 1).clamp(min=1e-12)).float()
+                k2 = max(1, int(self.s2_keep_frac * s2_new[0].numel()))
+                th2 = torch.topk(s2_new.abs().flatten(1), k2, dim=1, largest=True, sorted=False).values.min(dim=1).values
+                m2 = (s2_new.abs() >= th2.view(bsz, 1, 1).clamp(min=1e-12)).float()
+            upd1, upd2 = s1_new * m1, s2_new * m2
+        else:
+            upd1, upd2 = s1_new, s2_new
+
+        w1_new = ((1.0 - alpha) * w1 + upd1).clamp(-1.5, 1.5)
+        w2_new = ((1.0 - alpha) * w2 + upd2).clamp(-1.5, 1.5)
+        return w1_new, w2_new, s1_new, s2_new
 
     def forward(
         self,
@@ -406,11 +453,17 @@ class NeuralMemory(nn.Module):
                 w2 = self.init_w2.float().unsqueeze(0).expand(bsz, -1, -1)
                 mem_out, _, _ = self._memory_forward(q, w1, w2)
         else:
-            # 推論時: 現在の Fast Weights から記憶を引き出したあと、新しい入力を驚き度で記憶更新
+            # 推論時またはチャンク跨ぎ微分可能メタ学習時:
+            # 現在の Fast Weights から記憶を引き出したあと、新しい入力を驚き度で記憶更新
             q = F.normalize(self.q_proj(x).float(), dim=-1)
             mem_out, _, _ = self._memory_forward(q, state.w1, state.w2)
-            if update_memory and not self.training:
-                self.memorize(x, state)
+            if update_memory:
+                if self.training:
+                    w1_n, w2_n, s1_n, s2_n = self.differentiable_memorize_step(x, state.w1, state.w2, state.s1, state.s2)
+                    state.w1, state.w2, state.s1, state.s2 = w1_n, w2_n, s1_n, s2_n
+                    state.steps += 1
+                else:
+                    self.memorize(x, state)
 
         out = self.out_proj(mem_out.to(orig_dtype))
         return self.dropout(out) * self.mix_scale

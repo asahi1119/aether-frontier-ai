@@ -43,7 +43,7 @@ class ModelConfig:
     memory_mode: str = "dense"  # "dense" | "s2_sparse" | "s2_ternary" | "s2_slot"
     s2_keep_frac: float = 0.20
     s2_drop_svd: int = 1
-    meta_train_chunks: int = 1  # >1 のとき事前学習中にも因果チャンク単位で Titans メタ記憶学習を実施
+    meta_train_chunks: int = 4  # >1 のとき事前学習中にも因果チャンク単位で Titans メタ記憶学習（k/v/gate 全学習）を実施
     recurrent_steps: int = 1  # Recurrent Depth 知見: >1 のとき中核ブロックを潜在空間で重み共有ループ反復
     # Aether v4.0 最先端理論フラグ（既存チェックポイントと 100% 後方互換）
     use_mhc: bool = False  # DeepSeek mHC: Birkhoff 多面体制約マルチストリーム残差
@@ -523,13 +523,15 @@ class MiniLLM(nn.Module):
         batch_size: int = 1,
         device: torch.device | None = None,
         recurrent_steps: int | None = None,
+        *,
+        differentiable: bool = False,
     ) -> ModelMemoryState:
         """推論時重み学習（Titans NeuralMemory）のセッション状態を生成する."""
         dev = device or self.token_embedding.weight.device
         dtype = self.token_embedding.weight.dtype
         sched = self._execution_schedule(recurrent_steps)
         states = [
-            self.blocks[b_idx].neural_memory.create_state(batch_size, dev, dtype)
+            self.blocks[b_idx].neural_memory.create_state(batch_size, dev, dtype, differentiable=differentiable)
             if self.blocks[b_idx].neural_memory is not None
             else None
             for b_idx, _ in sched

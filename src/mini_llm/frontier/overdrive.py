@@ -73,10 +73,12 @@ class OverdriveResult:
     verdict: str = "FAIL"  # "PASS" | "FAIL" | "INCONCLUSIVE" | "NO_TESTS"
     quarantined_count: int = 0
     recalled_lessons: int = 0
+    draft_code: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "code": self.code,
+            "draft_code": self.draft_code,
             "self_tests": self.self_tests,
             "self_tests_passed": self.self_tests_passed,
             "verdict": self.verdict,
@@ -352,6 +354,7 @@ class StrataOverdriveSolver:
             enable_thinking=False,
         )
         best_code = _extract_best_code(draft_res.text)
+        initial_draft_code = best_code
         best_raw = draft_res.text
         refrain_hit = ctrl.detect_refrain_redundancy(draft_res.text)
 
@@ -566,4 +569,5 @@ class StrataOverdriveSolver:
             verdict=cur_verdict,
             quarantined_count=total_quarantined,
             recalled_lessons=recalled_count,
+            draft_code=initial_draft_code,
         )

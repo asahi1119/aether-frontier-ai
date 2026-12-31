@@ -454,3 +454,46 @@ def test_meta_ttt_trains_kv_gates_and_preserves_causality() -> None:
         lg1, _ = model(x)
         lg2, _ = model(x_mod)
     assert torch.allclose(lg1[:, :12, :], lg2[:, :12, :], atol=1e-5)
+
+
+def test_titans_cross_chunk_differentiable_memory_and_s2_slot_nonsaturation() -> None:
+    """チャンク跨ぎ微分可能 Fast Weights 引き継ぎで全射影に勾配が届き、s2_slot が 20 ステップ連続更新でも飽和しないこと."""
+    torch.manual_seed(42)
+    cfg = ModelConfig(
+        vocab_size=48,
+        context_length=16,
+        d_model=32,
+        n_heads=4,
+        n_kv_heads=2,
+        n_layers=2,
+        dropout=0.0,
+        use_neural_memory=True,
+        memory_mode="s2_slot",
+        attentional_bias="miras_huber",
+    )
+    model = MiniLLM(cfg).train()
+    st = model.create_memory_state(2, device=torch.device("cpu"), differentiable=True)
+    c0 = torch.randint(0, 48, (2, 16))
+    c1 = torch.randint(0, 48, (2, 16))
+    _, _ = model(c0, memory_state=st, update_memory=True)
+    _, loss = model(c1, targets=c1, memory_state=st, update_memory=False)
+    assert loss is not None
+    loss.backward()
+    nm = model.blocks[0].neural_memory
+    assert nm is not None
+    for pname in ("k_proj", "v_proj", "q_proj", "gate_proj"):
+        g = getattr(nm, pname).weight.grad
+        assert g is not None and float(g.abs().sum().item()) > 0.0
+
+    # 20 ステップ連続更新しても s2_slot が ±1.5 に張り付かず循環利用されること
+    model.eval()
+    st_eval = model.create_memory_state(1, device=torch.device("cpu"))
+    with torch.no_grad():
+        for _ in range(20):
+            x = torch.randn(1, 8, 32) * 0.8
+            nm.memorize(x, st_eval.layers[0])
+    lst = st_eval.layers[0]
+    assert lst is not None and lst.slot_mask1 is not None
+    assert float((lst.w1.abs() >= 1.49).float().mean().item()) < 0.05
+    assert float(lst.slot_mask1.float().mean().item()) < 0.99
+
