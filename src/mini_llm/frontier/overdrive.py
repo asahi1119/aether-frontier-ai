@@ -35,10 +35,19 @@ DRAFT_SYS_PROMPT = (
 
 TEST_SYNTH_SYS_PROMPT = (
     "あなたは厳格な QA エンジニアです。与えられた問題仕様だけに基づき、実装のバグやエッジケース漏れを\n"
-    "暴くための Python `assert` テストを 5〜7 行作成し、1 つの ```python ... ``` ブロックで出力してください。\n"
+    "暴くための Python `assert` テストを 6〜9 行作成し、1 つの ```python ... ``` ブロックで出力してください。\n"
     "ルール:\n"
-    "- 暗算ミスしやすい複雑な大きい入力は避け、手で100%検算できる小さな入力（空入力・要素1個・簡単な2〜4要素の境界例・単項マイナス等）のみを書くこと。\n"
+    "- 問題文に明記されたすべての要件・演算子・記号・例外条件（空入力、要素1個、0、負数、単項演算子 + / -、ネスト、重複など該当するもの）を 1 つ残らずカバーすること。\n"
+    "- 暗算ミスしやすい複雑な大きい入力は避け、手で100%検算できる小さな入力（1〜4要素の境界例）のみを書くこと。\n"
     "- 対象関数/クラスを直接呼び出す独立した `assert` 文（または短いセットアップ＋assert）のみを書くこと。"
+)
+
+CROSS_FAMILY_QA_SYS_PROMPT = (
+    "あなたは別チーム所属の意地悪な仕様監査エンジニア（Cross-Family Adversarial QA）です。\n"
+    "別の開発者が書いた実装には「仕様の細かい見落とし」が潜んでいます。実装コードは見ずに仕様文だけを読み、\n"
+    "開発者がうっかり忘れがちな細かい仕様・コーナーケース（単項演算子、空文字・空配列、境界0/1、連続記号、優先順位など）を\n"
+    "ピンポイントで突く Python `assert` テストを 5〜7 行だけ、1 つの ```python ... ``` ブロックで書いてください。\n"
+    "必ず暗算ミスしない小さな入力のみを使い、確実に仕様通り正しい期待値だけを書くこと。"
 )
 
 REPAIR_SYS_PROMPT = (
@@ -85,6 +94,7 @@ class OverdriveResult:
     vrr_fresh_used: bool = False
     vrr_fresh_won: bool = False
     candidates_evaluated: int = 1
+    cross_family_tests_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -98,6 +108,7 @@ class OverdriveResult:
             "vrr_fresh_used": self.vrr_fresh_used,
             "vrr_fresh_won": self.vrr_fresh_won,
             "candidates_evaluated": self.candidates_evaluated,
+            "cross_family_tests_count": self.cross_family_tests_count,
             "repairs_used": self.repairs_used,
             "attempts": [
                 {
@@ -328,6 +339,8 @@ class StrataOverdriveSolver:
         enable_thinking_on_repair: bool = True,
         adaptive_repair_thinking: bool = True,
         enable_vrr_fresh_branch: bool = True,
+        test_backend: LLMBackend | None = None,
+        extra_self_tests: list[str] | None = None,
         sleep_workspace: Path | None = None,
     ) -> None:
         self.backend = backend
@@ -336,7 +349,34 @@ class StrataOverdriveSolver:
         self.enable_thinking_on_repair = enable_thinking_on_repair
         self.adaptive_repair_thinking = adaptive_repair_thinking
         self.enable_vrr_fresh_branch = enable_vrr_fresh_branch
+        self.test_backend = test_backend
+        self.extra_self_tests = list(extra_self_tests) if extra_self_tests else []
         self.sleep_workspace = sleep_workspace
+
+    @staticmethod
+    def synthesize_cross_family_tests(
+        critic_backend: LLMBackend,
+        problem_prompt: str,
+        *,
+        max_tokens: int = 360,
+        enable_thinking: bool = False,
+    ) -> list[str]:
+        """異系統モデル（例: LLM-jp-4.2-8B）だけで独立して敵対的エッジケーステストを事前合成する.
+
+        12GB VRAM 1 枚環境では、先に異系統モデルでテスト群を合成→`close()` で VRAM 解放してから、
+        主モデル（35B MoE）へ `extra_self_tests` として渡す逐次方式により OOM ゼロで異系統合議を実現できる。
+        """
+        res = critic_backend.generate(
+            messages=[
+                {"role": "system", "content": CROSS_FAMILY_QA_SYS_PROMPT},
+                {"role": "user", "content": f"以下の問題仕様で見落とされがちなコーナーケース assert テストを書いてください:\n\n{problem_prompt}"},
+            ],
+            max_tokens=max_tokens,
+            temperature=0.0,
+            seed=2027,
+            enable_thinking=enable_thinking,
+        )
+        return _extract_clean_assert_lines(res.text)
 
     def solve(
         self,
@@ -375,6 +415,7 @@ class StrataOverdriveSolver:
         refrain_hit = ctrl.detect_refrain_redundancy(draft_res.text)
 
         # Stage 2: 敵対的エッジケーステスト合成（TDD モード時は external_test を使用）
+        cross_family_count = 0
         if use_external_as_oracle and external_test:
             test_lines = _extract_clean_assert_lines(external_test)
             self_tests_src = external_test
@@ -384,12 +425,29 @@ class StrataOverdriveSolver:
                     {"role": "system", "content": TEST_SYNTH_SYS_PROMPT},
                     {"role": "user", "content": f"以下の問題仕様に対する厳密なエッジケース assert テストを書いてください:\n\n{problem_prompt}"},
                 ],
-                max_tokens=280,
+                max_tokens=320,
                 temperature=0.0,
                 seed=101,
                 enable_thinking=False,
             )
             test_lines = _extract_clean_assert_lines(t_res.text)
+
+            # 異系統テスト合成（同一モデルの「共倒れ盲点」を排除するため別系統モデル由来のテストを重複排除して統合）
+            cf_lines: list[str] = list(self.extra_self_tests)
+            if self.test_backend is not None:
+                try:
+                    cf_lines.extend(self.synthesize_cross_family_tests(self.test_backend, problem_prompt))
+                except Exception:
+                    pass
+            if cf_lines:
+                seen_norm = {" ".join(ln.split()) for ln in test_lines}
+                for ln in cf_lines:
+                    key = " ".join(ln.split())
+                    if key and key not in seen_norm:
+                        seen_norm.add(key)
+                        test_lines.append(ln)
+                        cross_family_count += 1
+
             self_tests_src = "\n".join(test_lines)
 
         # 初稿の評価結果を capture_values=True で 1 回取得してキャッシュ（r==1 の重複サブプロセス実行を削減）
@@ -646,4 +704,5 @@ class StrataOverdriveSolver:
             vrr_fresh_used=vrr_fresh_used,
             vrr_fresh_won=vrr_fresh_won,
             candidates_evaluated=candidates_evaluated,
+            cross_family_tests_count=cross_family_count,
         )

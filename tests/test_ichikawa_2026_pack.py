@@ -178,3 +178,52 @@ def test_llm_as_an_improver_vrr_fresh_branch_rescues_stuck_local_repair() -> Non
     assert res.vrr_fresh_won is True
     assert res.candidates_evaluated >= 3
     assert "abs(x) ** 2" in res.code
+
+
+def test_cross_family_test_synthesis_breaks_correlated_blind_spot() -> None:
+    """同一モデルの共倒れ盲点（実装と自己テストの両方で単項+を忘れる）を異系統テスト合成が突いて修復突破すること."""
+
+    class _BlindMainBackend(LLMBackend):
+        def generate(self, messages, **kwargs) -> GenerationResult:
+            sys_txt = messages[0].get("content", "")
+            if "QA エンジニア" in sys_txt:
+                # 主モデルは単項マイナスしかテストしない（共倒れ盲点）
+                return GenerationResult(text="```python\nassert parse_num('-5') == -5\nassert parse_num('3') == 3\n```", elapsed_s=0.01, tokens=6)
+            if "熟練デバッガ" in sys_txt:
+                # 異系統テストの失敗を見て単項プラスに対応
+                assert "+5" in messages[-1]["content"]
+                return GenerationResult(
+                    text="```python\ndef parse_num(s):\n    s = s.strip()\n    return int(s)\n```",
+                    elapsed_s=0.01,
+                    tokens=8,
+                )
+            # 初稿は単項プラスで落ちる実装
+            return GenerationResult(
+                text="```python\ndef parse_num(s):\n    s = s.strip()\n    if s.startswith('+'): raise ValueError('unexpected +')\n    return int(s)\n```",
+                elapsed_s=0.01,
+                tokens=8,
+            )
+
+    class _CrossFamilyCriticBackend(LLMBackend):
+        def generate(self, messages, **kwargs) -> GenerationResult:
+            # 異系統モデルは重複 1 本 + 単項プラスの盲点テスト 1 本を提案
+            return GenerationResult(
+                text="```python\nassert parse_num('3') == 3\nassert parse_num('+5') == 5\n```",
+                elapsed_s=0.01,
+                tokens=8,
+            )
+
+    # 異系統なしでは初稿が偽合格で素通りしてしまう
+    sol_single = StrataOverdriveSolver(_BlindMainBackend(), max_repairs=1)
+    r_single = sol_single.solve("符号付き整数文字列をパースする parse_num(s) を実装せよ")
+    assert r_single.repairs_used == 0
+    assert "unexpected +" in r_single.code
+
+    # 異系統テスト合成ありでは +5 テストが盲点を暴き、1 回修復で正しく突破する
+    sol_cf = StrataOverdriveSolver(_BlindMainBackend(), max_repairs=1, test_backend=_CrossFamilyCriticBackend())
+    r_cf = sol_cf.solve("符号付き整数文字列をパースする parse_num(s) を実装せよ")
+    assert r_cf.verdict == "PASS"
+    assert r_cf.cross_family_tests_count == 1
+    assert r_cf.repairs_used == 1
+    assert "unexpected +" not in r_cf.code
+
