@@ -227,7 +227,7 @@ def main() -> None:
     # Web アプリ (MiniLLMBackend) からそのまま読める公式チェックポイント形式で保存
     torch.save(
         {
-            "model_state": titan_model.state_dict(),
+            "model_state_dict": titan_model.state_dict(),
             "model_config": cfg_titan.to_dict(),
             "tokenizer_path": str(TOK_PATH),
             "metrics": m_titan,

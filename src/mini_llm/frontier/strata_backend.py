@@ -219,6 +219,7 @@ class StrataBackend(OpenAICompatBackend):
             "top_p": top_p,
             "seed": seed,
             "stream": True,
+            "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
         }
         req = urllib.request.Request(
             url,
@@ -274,15 +275,16 @@ class StrataBackend(OpenAICompatBackend):
                 r_piece = delta.get("reasoning_content") or ""
                 c_piece = delta.get("content") or ""
 
-                if enable_thinking and r_piece:
-                    if not emitted_think_open:
-                        emitted_think_open = True
-                        if on_piece is not None:
-                            on_piece("<think>")
+                if r_piece:
                     collected_think.append(r_piece)
-                    if on_piece is not None:
-                        on_piece(r_piece)
-                    n_chunks += 1
+                    if enable_thinking:
+                        if not emitted_think_open:
+                            emitted_think_open = True
+                            if on_piece is not None:
+                                on_piece("<think>")
+                        if on_piece is not None:
+                            on_piece(r_piece)
+                        n_chunks += 1
 
                 if c_piece:
                     if emitted_think_open and not emitted_think_close:
@@ -300,7 +302,13 @@ class StrataBackend(OpenAICompatBackend):
 
         body_str = "".join(collected_body)
         think_str = "".join(collected_think)
-        full_text = f"<think>{think_str}</think>\n{body_str}" if (enable_thinking and think_str) else body_str
+        if enable_thinking and think_str:
+            full_text = f"<think>{think_str}</think>\n{body_str}"
+        elif body_str:
+            full_text = body_str
+        else:
+            # サーバー側が thinking 強制で content を空にした場合の安全フォールバック
+            full_text = think_str
         return GenerationResult(
             text=full_text,
             elapsed_s=time.perf_counter() - t0,

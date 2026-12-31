@@ -123,14 +123,17 @@ class ModelConfig:
 
 
 class RMSNorm(nn.Module):
-    """Root Mean Square Layer Normalization."""
+    """Root Mean Square Layer Normalization（PyTorch 2.4+ では融合カーネル F.rms_norm を自動利用）."""
 
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
         super().__init__()
+        self.dim = dim
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if hasattr(F, "rms_norm"):
+            return F.rms_norm(x, (self.dim,), self.weight, self.eps)
         orig_dtype = x.dtype
         x_float = x.float()
         rms = torch.rsqrt(x_float.pow(2).mean(dim=-1, keepdim=True) + self.eps)
@@ -208,6 +211,14 @@ class CausalSelfAttention(nn.Module):
         else:
             self.q_norm = None
             self.k_norm = None
+        self._fused_qkv_w: torch.Tensor | None = None
+        self._q_dim = self.n_heads * self.head_dim
+        self._kv_dim = self.n_kv_heads * self.head_dim
+
+    def train(self, mode: bool = True):
+        if mode:
+            self._fused_qkv_w = None
+        return super().train(mode)
 
     def forward(
         self,
@@ -219,9 +230,30 @@ class CausalSelfAttention(nn.Module):
     ) -> torch.Tensor:
         bsz, seq_len, d_model = x.shape
 
-        q = self.q_proj(x).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
-        k = self.k_proj(x).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
-        v = self.v_proj(x).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        use_fused = (
+            not self.training
+            and not self.q_proj._forward_hooks
+            and not self.k_proj._forward_hooks
+            and not self.v_proj._forward_hooks
+        )
+        if use_fused:
+            if (
+                self._fused_qkv_w is None
+                or self._fused_qkv_w.device != x.device
+                or self._fused_qkv_w.dtype != x.dtype
+            ):
+                self._fused_qkv_w = torch.cat(
+                    (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight), dim=0
+                ).to(device=x.device, dtype=x.dtype).contiguous()
+            qkv = F.linear(x, self._fused_qkv_w)
+            q, k, v = qkv.split((self._q_dim, self._kv_dim, self._kv_dim), dim=-1)
+            q = q.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+            k = k.view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+            v = v.view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        else:
+            q = self.q_proj(x).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+            k = self.k_proj(x).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+            v = self.v_proj(x).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
         # PHOTON 知見: QK-Norm で外れ値を抑え、後段の 4bit KV 量子化による精度劣化を防ぐ
         if self.q_norm is not None and self.k_norm is not None:
@@ -278,7 +310,7 @@ class CausalSelfAttention(nn.Module):
 
 
 class SwiGLU(nn.Module):
-    """SwiGLU フィードフォワードネットワーク."""
+    """SwiGLU フィードフォワードネットワーク（推論時は gate+up 結合 GEMM で高速化）."""
 
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
@@ -287,8 +319,30 @@ class SwiGLU(nn.Module):
         self.up_proj = nn.Linear(config.d_model, config.d_ff, bias=False)
         self.down_proj = nn.Linear(config.d_ff, config.d_model, bias=False)
         self.dropout = nn.Dropout(config.dropout)
+        self._fused_gu_w: torch.Tensor | None = None
+
+    def train(self, mode: bool = True):
+        if mode:
+            self._fused_gu_w = None
+        return super().train(mode)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        use_fused = (
+            not self.training
+            and not self.gate_proj._forward_hooks
+            and not self.up_proj._forward_hooks
+        )
+        if use_fused:
+            if (
+                self._fused_gu_w is None
+                or self._fused_gu_w.device != x.device
+                or self._fused_gu_w.dtype != x.dtype
+            ):
+                self._fused_gu_w = torch.cat(
+                    (self.gate_proj.weight, self.up_proj.weight), dim=0
+                ).to(device=x.device, dtype=x.dtype).contiguous()
+            gate, up = F.linear(x, self._fused_gu_w).chunk(2, dim=-1)
+            return self.down_proj(F.silu(gate) * up)
         gated = F.silu(self.gate_proj(x)) * self.up_proj(x)
         return self.dropout(self.down_proj(gated))
 

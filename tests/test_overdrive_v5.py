@@ -137,3 +137,51 @@ def test_web_server_v5_cockpit_overdrive_and_sleep_evolve_apis(tmp_path: Path) -
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_overdrive_single_process_batch_eval_and_test_quarantine() -> None:
+    """単一サブプロセス JSON 一括評価と暗算ミス assert 自動隔離が正確に動作すること."""
+    from mini_llm.frontier.overdrive import (
+        _quarantine_miscomputed_asserts,
+        _score_code_against_tests,
+    )
+
+    code_a = "def sq_plus(x):\n    return x * x + 1\n"
+    code_b = "def sq_plus(x):\n    return (x ** 2) + 1\n"
+    tests = [
+        "assert sq_plus(0) == 1",
+        "assert sq_plus(3) == 10",
+        "assert sq_plus(4) == 999",  # 合成テスト側の暗算ミス
+    ]
+    ok, passed, total, err = _score_code_against_tests(code_a, tests)
+    assert ok is False and passed == 2 and total == 3 and "assert sq_plus(4) == 999" in err
+
+    kept, n_q = _quarantine_miscomputed_asserts(code_a, code_b, tests)
+    assert n_q == 1
+    assert len(kept) == 2
+    ok2, passed2, total2, _ = _score_code_against_tests(code_a, kept)
+    assert ok2 is True and passed2 == 2 and total2 == 2
+
+
+def test_overdrive_adaptive_thinking_escalation() -> None:
+    """初回修復 (r==1) は thinking=False で高速修復し、r>=2 のみ深思考を解禁すること."""
+    seen_thinking: list[bool] = []
+
+    class _EscalationBackend(LLMBackend):
+        def generate(self, messages, **kwargs) -> GenerationResult:
+            sys_txt = messages[0].get("content", "")
+            if "QA エンジニア" in sys_txt:
+                return GenerationResult(text="```python\nassert f(3) == 6\n```", elapsed_s=0.01, tokens=5)
+            if "熟練デバッガ" in sys_txt:
+                seen_thinking.append(bool(kwargs.get("enable_thinking", False)))
+                if len(seen_thinking) == 1:
+                    # 1 回目の修復はわざと外して 2 回目エスカレーションを起こす
+                    return GenerationResult(text="```python\ndef f(x): return x + 1\n```", elapsed_s=0.01, tokens=5)
+                return GenerationResult(text="```python\ndef f(x): return x * 2\n```", elapsed_s=0.01, tokens=5)
+            return GenerationResult(text="```python\ndef f(x): return x\n```", elapsed_s=0.01, tokens=5)
+
+    solver = StrataOverdriveSolver(_EscalationBackend(), max_repairs=2, adaptive_repair_thinking=True)
+    res = solver.solve("f(x) = 2x を実装せよ", external_test="assert f(3) == 6", use_external_as_oracle=True)
+    assert res.self_tests_passed is True
+    assert seen_thinking == [False, True]
+

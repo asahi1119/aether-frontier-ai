@@ -20,18 +20,56 @@ import torch
 import torch.nn.functional as F
 
 
+_HADAMARD_CACHE: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
+_U4_LUT_CACHE: dict[tuple[str, torch.dtype], torch.Tensor] = {}
+
+
+def _get_hadamard_matrix(dim: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """正規化 Walsh-Hadamard 直交行列 H_dim (dim, dim) をキャッシュ取得する（H = H^T = H^-1）."""
+    key = (dim, str(device), dtype)
+    mat = _HADAMARD_CACHE.get(key)
+    if mat is None:
+        h = torch.ones((1, 1), dtype=torch.float32)
+        n = 1
+        while n < dim:
+            h = torch.cat((torch.cat((h, h), dim=1), torch.cat((h, -h), dim=1)), dim=0)
+            n *= 2
+        h = h * (1.0 / math.sqrt(dim))
+        mat = h.to(device=device, dtype=dtype).contiguous()
+        _HADAMARD_CACHE[key] = mat
+    return mat
+
+
+def _get_u4_lut(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """uint8 (0..255) -> 2 個の 4bit 対称値 (lo, hi in [-8, 7]) へ一撃変換する 256x2 LUT."""
+    key = (str(device), dtype)
+    lut = _U4_LUT_CACHE.get(key)
+    if lut is None:
+        b = torch.arange(256, dtype=torch.int64)
+        lo = (b & 0x0F) - 8
+        hi = ((b >> 4) & 0x0F) - 8
+        lut = torch.stack((lo, hi), dim=-1).to(device=device, dtype=dtype).contiguous()
+        _U4_LUT_CACHE[key] = lut
+    return lut
+
+
 def hadamard_transform(x: torch.Tensor) -> torch.Tensor:
     """正規化 Walsh-Hadamard 変換（WHT）を最終次元に適用する.
 
     最終次元 D は 2 のべき乗である必要がある。
     正規化されているため自己逆変換（hadamard_transform(hadamard_transform(x)) == x）かつ
     内積保存（<Wx, Wy> == <x, y>）が成り立つ。
+    dim <= 512 では固定直交行列キャッシュとの 1 発 F.linear で高速化する。
     """
     dim = x.shape[-1]
     if dim <= 1:
         return x
     if dim & (dim - 1) != 0:
         raise ValueError(f"Walsh-Hadamard 変換には最終次元が 2 のべき乗である必要があります (dim={dim})。")
+
+    if dim <= 512:
+        h_mat = _get_hadamard_matrix(dim, x.device, x.dtype)
+        return F.linear(x, h_mat)
 
     orig_dtype = x.dtype
     h = x.float()
@@ -88,20 +126,17 @@ def _dequantize_symmetric(
     dim: int,
     dtype: torch.dtype,
 ) -> torch.Tensor:
-    """_quantize_symmetric で圧縮したテンソルを元の形状へ逆量子化する."""
+    """_quantize_symmetric で圧縮したテンソルを元の形状へ逆量子化する（4bit は 256x2 LUT で 1 発展開）."""
     n_groups = scales.shape[-2]
     eff_group = dim // n_groups
 
     if bits == 8:
-        q = q_packed.view(*q_packed.shape[:-1], n_groups, eff_group).float()
-    else:
-        lo = (q_packed & 0x0F).to(torch.int8) - 8
-        hi = ((q_packed >> 4) & 0x0F).to(torch.int8) - 8
-        q_flat = torch.stack((lo, hi), dim=-1).reshape(*q_packed.shape[:-1], dim)
-        q = q_flat.view(*q_packed.shape[:-1], n_groups, eff_group).float()
+        q = q_packed.view(*q_packed.shape[:-1], n_groups, eff_group).to(dtype)
+        return (q * scales.to(dtype)).reshape(*q_packed.shape[:-1], dim)
 
-    out = (q * scales.float()).reshape(*q_packed.shape[:-1], dim)
-    return out.to(dtype)
+    lut = _get_u4_lut(q_packed.device, dtype)
+    q_flat = F.embedding(q_packed.to(torch.int32), lut).reshape(*q_packed.shape[:-1], n_groups, eff_group)
+    return (q_flat * scales.to(dtype)).reshape(*q_packed.shape[:-1], dim)
 
 
 @dataclass
@@ -269,8 +304,10 @@ class LayerKVCache:
 
         if k_rest.size(2) > 0:
             sal_new = (k_rest.float().norm(dim=-1) + v_rest.float().norm(dim=-1)).mean(dim=(0, 1))
-            kq, ks = _quantize_symmetric(self._transform_in(k_rest), self.bits, self.config.group_size)
-            vq, vs = _quantize_symmetric(self._transform_in(v_rest), self.bits, self.config.group_size)
+            kv_cat = torch.cat((k_rest, v_rest), dim=0)
+            kv_q, kv_s = _quantize_symmetric(self._transform_in(kv_cat), self.bits, self.config.group_size)
+            kq, vq = kv_q.chunk(2, dim=0)
+            ks, vs = kv_s.chunk(2, dim=0)
             if self.k_q is None:
                 self.k_q, self.k_s = kq, ks
                 self.v_q, self.v_s = vq, vs
@@ -296,8 +333,10 @@ class LayerKVCache:
             k_parts.append(self.k_fp.to(dtype))
             v_parts.append(self.v_fp.to(dtype))
         if self.k_q is not None and self.k_s is not None and self.v_q is not None and self.v_s is not None:
-            k_dec = self._transform_out(_dequantize_symmetric(self.k_q, self.k_s, self.bits, self.head_dim, dtype))
-            v_dec = self._transform_out(_dequantize_symmetric(self.v_q, self.v_s, self.bits, self.head_dim, dtype))
+            kv_q = torch.cat((self.k_q, self.v_q), dim=0)
+            kv_s = torch.cat((self.k_s, self.v_s), dim=0)
+            kv_dec = self._transform_out(_dequantize_symmetric(kv_q, kv_s, self.bits, self.head_dim, dtype))
+            k_dec, v_dec = kv_dec.chunk(2, dim=0)
             k_parts.append(k_dec)
             v_parts.append(v_dec)
 

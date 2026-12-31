@@ -32,12 +32,23 @@ import torch.nn.functional as F
 # =============================================================================
 
 def sinkhorn_knopp_project(logits: torch.Tensor, *, n_iters: int = 20, eps: float = 1e-8) -> torch.Tensor:
-    """任意の実数行列 (..., n, n) を log-domain Sinkhorn-Knopp 反復で Birkhoff 多面体（二重確率行列）へ射影する.
+    """任意の実数行列 (..., n, n) を Sinkhorn-Knopp 反復で Birkhoff 多面体（二重確率行列）へ射影する.
 
     出力行列 H は H_ij >= 0、すべての行和 = 1、すべての列和 = 1、スペクトルノルム <= 1 を満たす。
+    - 学習時 (n_iters >= 12): log-domain で極端値でも数値安定に厳密射影
+    - 推論高速パス (n_iters <= 8): max 引き exp 後の乗算正規化で logsumexp オーバーヘッドを大幅削減
     """
+    iters = max(1, int(n_iters))
+    if iters <= 8 and not logits.requires_grad:
+        z = logits if logits.dtype == torch.float32 else logits.float()
+        z = z - z.amax(dim=(-2, -1), keepdim=True)
+        mat = torch.exp(z) + eps
+        for _ in range(iters):
+            mat = mat / (mat.sum(dim=-1, keepdim=True) + eps)
+            mat = mat / (mat.sum(dim=-2, keepdim=True) + eps)
+        return mat if mat.dtype == logits.dtype else mat.to(dtype=logits.dtype)
     log_m = logits.float()
-    for _ in range(max(1, int(n_iters))):
+    for _ in range(iters):
         log_m = log_m - torch.logsumexp(log_m, dim=-1, keepdim=True)
         log_m = log_m - torch.logsumexp(log_m, dim=-2, keepdim=True)
     return torch.exp(log_m).to(dtype=logits.dtype)
@@ -66,12 +77,16 @@ class ManifoldHyperConnection(nn.Module):
         n_streams: int = 4,
         *,
         sinkhorn_iters: int = 12,
+        eval_sinkhorn_iters: int = 6,
         init_res_diag: float = 3.0,
     ) -> None:
         super().__init__()
         self.d_model = d_model
         self.n_streams = max(2, int(n_streams))
         self.sinkhorn_iters = sinkhorn_iters
+        self.eval_sinkhorn_iters = max(2, int(eval_sinkhorn_iters))
+        self._fused_w: torch.Tensor | None = None
+        self._fused_ver: int = -1
 
         # ストリーム状態から動的係数 (H_pre, H_post, H_res) を生成（軽量・厳密因果）
         self.norm = nn.LayerNorm(d_model, elementwise_affine=False)
@@ -94,22 +109,50 @@ class ManifoldHyperConnection(nn.Module):
         nn.init.zeros_(self.post_proj.weight)
         nn.init.zeros_(self.res_proj.weight)
 
+    def train(self, mode: bool = True):
+        if mode:
+            self._fused_w = None
+        return super().train(mode)
+
+    def _get_fused_weight(self, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        """推論時に pre/post/res の 3 つの Linear (計 n+2 行) を 1 発の GEMM に融合キャッシュする."""
+        if (
+            self._fused_w is None
+            or self._fused_w.device != device
+            or self._fused_w.dtype != dtype
+        ):
+            self._fused_w = torch.cat(
+                [self.pre_proj.weight, self.post_proj.weight, self.res_proj.weight], dim=0
+            ).to(device=device, dtype=dtype).contiguous()
+        return self._fused_w
+
     def compute_coefficients(self, x_streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """(H_pre [B,T,n], H_post [B,T,n], H_res [B,T,n,n]) を計算する."""
         xn = self.norm(x_streams)
-        pre_logits = self.alpha_pre * self.pre_proj(xn).squeeze(-1) + self.bias_pre
-        post_logits = self.alpha_post * self.post_proj(xn).squeeze(-1) + self.bias_post
-        res_logits = self.alpha_res * self.res_proj(xn) + self.bias_res
+        if not self.training:
+            # 推論高速パス: 3 Linear を 1 回の F.linear に融合し、カーネル起動回数を 1/3 に削減
+            fw = self._get_fused_weight(xn.dtype, xn.device)
+            all_proj = F.linear(xn, fw)  # (B, T, n, n + 2)
+            pre_logits = self.alpha_pre * all_proj[..., 0] + self.bias_pre
+            post_logits = self.alpha_post * all_proj[..., 1] + self.bias_post
+            res_logits = self.alpha_res * all_proj[..., 2:] + self.bias_res
+            n_it = self.eval_sinkhorn_iters
+        else:
+            pre_logits = self.alpha_pre * self.pre_proj(xn).squeeze(-1) + self.bias_pre
+            post_logits = self.alpha_post * self.post_proj(xn).squeeze(-1) + self.bias_post
+            res_logits = self.alpha_res * self.res_proj(xn) + self.bias_res
+            n_it = self.sinkhorn_iters
 
         h_pre = F.softmax(pre_logits, dim=-1)  # 非負・和=1
         h_post = 2.0 * torch.sigmoid(post_logits)  # 非負・初期≈1.0
-        h_res = sinkhorn_knopp_project(res_logits, n_iters=self.sinkhorn_iters)  # 二重確率行列
+        h_res = sinkhorn_knopp_project(res_logits, n_iters=n_it)  # 二重確率行列
         return h_pre, h_post, h_res
 
     def aggregate(self, x_streams: torch.Tensor) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """マルチストリーム X (B,T,n,D) からサブレイヤー入力 (B,T,D) を構築し、書き戻し用係数を返す."""
         h_pre, h_post, h_res = self.compute_coefficients(x_streams)
-        h_in = torch.einsum("btn,btnd->btd", h_pre.to(x_streams.dtype), x_streams)
+        # einsum 文字列パースを廃止し、高速な batched matmul (B,T,1,n) @ (B,T,n,D) -> (B,T,D) へ置換
+        h_in = torch.matmul(h_pre.to(x_streams.dtype).unsqueeze(-2), x_streams).squeeze(-2)
         return h_in, (h_post, h_res)
 
     def scatter_add(
@@ -120,9 +163,8 @@ class ManifoldHyperConnection(nn.Module):
     ) -> torch.Tensor:
         """二重確率混合 H_res @ X と動的書き戻し H_post * layer_out を合成する."""
         h_post, h_res = coeffs
-        mixed = torch.einsum("btij,btjd->btid", h_res.to(x_streams.dtype), x_streams)
-        delta = h_post.to(layer_out.dtype).unsqueeze(-1) * layer_out.unsqueeze(-2)
-        return mixed + delta
+        mixed = torch.matmul(h_res.to(x_streams.dtype), x_streams)
+        return mixed + h_post.to(layer_out.dtype).unsqueeze(-1) * layer_out.unsqueeze(-2)
 
 
 # =============================================================================
@@ -171,6 +213,23 @@ class EngramConditionalMemory(nn.Module):
         self.out_proj = nn.Linear(d_model, d_model, bias=False)
         self.mix_scale = nn.Parameter(torch.tensor(0.15))
         self.dropout = nn.Dropout(dropout)
+        self._fused_kv_w: torch.Tensor | None = None
+        self._fused_tbl2: torch.Tensor | None = None
+        self._fused_tbl3: torch.Tensor | None = None
+        self.register_buffer("_pa", torch.tensor(self._PRIMES_A[: self.n_heads], dtype=torch.long), persistent=False)
+        self.register_buffer("_pb", torch.tensor(self._PRIMES_B[: self.n_heads], dtype=torch.long), persistent=False)
+        self.register_buffer(
+            "_head_offsets",
+            torch.arange(self.n_heads, dtype=torch.long) * self.table_size,
+            persistent=False,
+        )
+
+    def train(self, mode: bool = True):
+        if mode:
+            self._fused_kv_w = None
+            self._fused_tbl2 = None
+            self._fused_tbl3 = None
+        return super().train(mode)
 
     @staticmethod
     def _rms_norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -202,8 +261,23 @@ class EngramConditionalMemory(nn.Module):
         t1 = ext[:, 1:-1]     # t_{i-1}
         t2 = ext[:, :-2]      # t_{i-2}
 
-        parts: list[torch.Tensor] = []
         mod = self.table_size
+        if not self.training:
+            # 推論高速パス: 全ヘッドのハッシュ計算と Embedding 参照を 1 発のベクトル演算へ統合
+            pa = self._pa.to(device=dev)
+            pb = self._pb.to(device=dev)
+            off = self._head_offsets.to(device=dev)
+            t0u, t1u, t2u = t0.unsqueeze(-1), t1.unsqueeze(-1), t2.unsqueeze(-1)
+            idx2 = (((t1u * pa) ^ (t0u * pb)) % mod) + off
+            idx3 = (((t2u * (pa + 17)) ^ (t1u * pb) ^ (t0u * (pa ^ pb))) % mod) + off
+            if self._fused_tbl2 is None or self._fused_tbl2.device != dev:
+                self._fused_tbl2 = torch.cat([tbl.weight for tbl in self.tables_2g], dim=0).to(device=dev).contiguous()
+                self._fused_tbl3 = torch.cat([tbl.weight for tbl in self.tables_3g], dim=0).to(device=dev).contiguous()
+            assert self._fused_tbl3 is not None
+            e_all = 0.5 * (F.embedding(idx2, self._fused_tbl2) + F.embedding(idx3, self._fused_tbl3))
+            return e_all.reshape(bsz, seq_len, self.raw_dim)
+
+        parts: list[torch.Tensor] = []
         for h in range(self.n_heads):
             pa = self._PRIMES_A[h]
             pb = self._PRIMES_B[h]
@@ -222,11 +296,21 @@ class EngramConditionalMemory(nn.Module):
     ) -> torch.Tensor:
         """O(1) N-Gram 記憶をコンテキスト依存ゲート付きで融合した残差更新を返す."""
         e_raw = self._lookup_ngrams(input_ids, prev_tokens=prev_tokens).to(dtype=hidden.dtype)
-        k = self._rms_norm(self.k_proj(e_raw))
+        if not self.training:
+            if self._fused_kv_w is None or self._fused_kv_w.device != hidden.device or self._fused_kv_w.dtype != hidden.dtype:
+                self._fused_kv_w = torch.cat([self.k_proj.weight, self.v_proj.weight], dim=0).to(
+                    device=hidden.device, dtype=hidden.dtype
+                ).contiguous()
+            kv = F.linear(e_raw, self._fused_kv_w)
+            k_raw, v_raw = kv.split(self.d_model, dim=-1)
+        else:
+            k_raw = self.k_proj(e_raw)
+            v_raw = self.v_proj(e_raw)
+        k = self._rms_norm(k_raw)
         q = self._rms_norm(hidden)
         # トークン単位スカラーゲート alpha_t = sigmoid(<q_t, k_t> / sqrt(d))
         gate = torch.sigmoid((q * k).sum(dim=-1, keepdim=True) / math.sqrt(self.d_model))
-        v = self.v_proj(e_raw) * gate
+        v = v_raw * gate
 
         if self.conv_kernel > 1 and v.size(1) > 1:
             # 厳密因果左パディング depthwise conv

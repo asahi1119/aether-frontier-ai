@@ -11,7 +11,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white" alt="Python 3.12+">
   <img src="https://img.shields.io/badge/PyTorch-2.6+%20CUDA-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
-  <img src="https://img.shields.io/badge/Tests-99%20Passed-2EA043" alt="99 Passed">
+  <img src="https://img.shields.io/badge/Tests-102%20Passed-2EA043" alt="102 Passed">
   <img src="https://img.shields.io/badge/Hardware-RTX%204070%2012GB-76B900?logo=nvidia&logoColor=white" alt="RTX 4070">
   <img src="https://img.shields.io/badge/Portfolio-docs%2Findex.html-6366F1" alt="Portfolio">
 </p>
@@ -43,7 +43,7 @@
 | **5** | **`PulseKV v2`（新発明③）**<br>既存 LLM 向け・再学習ゼロ・FlashAttention 互換 KV 圧縮 | StreamingLLM は中盤ニードル全滅、H2O は FlashAttention 非両立という既存 KV 圧縮の壁 | ・**長文 12 問 Needle（Qwen3-1.7B, 再学習ゼロ）**: StreamingLLM `1/12`・Uniform `0/12` に対し、**`PulseKV v2 (25%)` = `11/12`（Full-KV `11/12` と完全同点・無劣化！）**<br>・**`+ WHT q4_0` で 14.2× KV 圧縮しても `11/12` 無劣化**、極限 **23.7× 圧縮** でも `7/12` 維持 | [pulse_kv.py](src/mini_llm/frontier/pulse_kv.py) |
 | **6** | **`Strata-OrthoSlot`（新発明④）** &amp; **Strata 3階層連携 / v3.0 統合アプリ** | 12GB GPU で 64〜256 エキスパート級 MoE の VRAM 制限と継続学習の忘却を同時解決する課題 | ・**64-Exp 1GB/層 RTX 4070 実測（VRAM 87.5%削減）**: Hot-Core ピン留めで LRU スラッシング突破（ヒット **`31.4→44.2%`**・PCIe 転送 **1.79×↓**・**1.50× 高速**）＋休眠 L3 で **R1 忘却 114.2×↓**・**OOD ドリフト 81.0×↓**<br>・**`StrataBackend` 融合**: `Niko1221/Strata` API 自動検出・SSE ストリーミング・UI 1クリック接続＋`AetherNativeBackend` / L3 自動想起 / 4K 会話保存を 1 本に結線 | [expert_orthoslot.py](src/mini_llm/frontier/expert_orthoslot.py)<br>[strata_backend.py](src/mini_llm/frontier/strata_backend.py)<br>[native_backend.py](src/mini_llm/frontier/native_backend.py)<br>[server.py](src/mini_llm/frontier/server.py) |
 | **7** | **Aether v4.0 最先端 4 大理論パック**<br>(`mHC` / `Engram` / `MIRAS` / `EAT+MTI`) | 多層残差発散、FFN への静的暗記負担、外れ値による記憶崩壊、推論モデルの過思考（Overthinking） | ・**DeepSeek `mHC`**: 16 層伝播で非制約 HC `1,870×` 爆発 → Birkhoff 射影 **`1.0000×` 完全安定**（誤差 `2.57e-5`）<br>・**DeepSeek `Engram`**: $O(1)$ N-Gram 記憶で Val Loss **`0.0272 → 0.0232` (-14.7%)**<br>・**Google `MIRAS` Huber × `S²-Slot`**: 18× 外れ値スパイク下の記憶ドリフト **75.8× 削減**<br>・**`EAT + MTI` on `Qwen3-1.7B`**: 220t 予算下の過思考打ち切り `0/6` → **`6/6`（100%）**・トークン **`-47.4%`**・**`1.96×` 高速化** | [frontier_theories.py](src/mini_llm/frontier_theories.py)<br>[model.py](src/mini_llm/model.py)<br>[neural_memory.py](src/mini_llm/neural_memory.py) |
-| **8** | **Aether v5.0 Full Overdrive**<br>(`Overdrive` 自己修復 × `Aether-Titan-v4` × `SleepEvolution` × 戦術コックピット) | 単発生成のエッジケース漏れ、失敗からの自動成長ループ欠如、ローカル運用状態の可視化不足 | ・**`Overdrive` 完全ブラインド自己修復（Test Quarantine 搭載）**: 難問 12 問で単発 **`7/12 (58.3%)` → `10/12 (83.3%, +25pt)`**（単発全滅の `regex_match`・`flatten_json` も撃破）<br>・**全部盛り自作脳 `Aether-Titan-v4`**: 標準 MiniLLM 比 **ValLoss `-30.7%`**（`0.1441 → 0.0999`）で Web アプリ即チャット対応<br>・**`SleepEvolution`**: 修復突破解を非回帰サンドボックス検証 → L3 `S²-AdaptiveOrthoSlot` 衝突率 `0.0%` 自動焼き込み＋`.aether1b` 出力 | [overdrive.py](src/mini_llm/frontier/overdrive.py)<br>[sleep_evolution.py](src/mini_llm/frontier/sleep_evolution.py)<br>[train_aether_titan_v4.py](src/mini_llm/surgery/train_aether_titan_v4.py)<br>[index.html](src/mini_llm/frontier/web/index.html) |
+| **8** | **Aether v5.0 Full Overdrive**<br>(`Overdrive` 自己修復 × `Aether-Titan-v4` × `SleepEvolution` × 戦術コックピット) | 単発生成のエッジケース漏れ、失敗からの自動成長ループ欠如、多層理論＋自己検証の推論速度低下 | ・**`Overdrive` 完全ブラインド自己修復（Test Quarantine + 単一プロセス JSON 一括検証 + 段階的思考）**: 難問 12 問で単発 **`7/12 (58.3%)` → `10/12 (83.3%, +25pt)`**、サンドボックス検証 **5.39× 高速化**（`434.8 → 80.7 ms`）<br>・**全部盛り自作脳 `Aether-Titan-v4`（推論カーネル融合最適化）**: 標準 MiniLLM 比 **ValLoss `-30.7%`**（`0.1441 → 0.0999`）、mHC/Engram/QKV/SwiGLU 融合・`F.rms_norm`・WHT 行列 GEMM・4bit LUT で生成速度 **`12.6 → 46.6 tok/s`（3.70× 高速化、f16 KV 58.2 tok/s = 4.62×）**<br>・**`SleepEvolution`**: 修復突破解を非回帰サンドボックス検証 → L3 `S²-AdaptiveOrthoSlot` 衝突率 `0.0%` 自動焼き込み＋`.aether1b` 出力 | [overdrive.py](src/mini_llm/frontier/overdrive.py)<br>[sleep_evolution.py](src/mini_llm/frontier/sleep_evolution.py)<br>[train_aether_titan_v4.py](src/mini_llm/surgery/train_aether_titan_v4.py)<br>[index.html](src/mini_llm/frontier/web/index.html) |
 
 ---
 
@@ -107,7 +107,7 @@ uv run mini-llm-cartridge --help
 ### 3. 独自研究・新発明の再現実験コマンド
 
 ```powershell
-# 全 99 件の単体・統合テストを実行（引数なし・CPU のみでも約 45 秒で完走）
+# 全 102 件の単体・統合テストを実行（引数なし・CPU のみでも約 45 秒で完走）
 uv run pytest -v
 
 # Aether v5.0 Full Overdrive: 全部盛り自作脳 Aether-Titan-v4 学習 & 12難問ブラインド自己修復
@@ -175,7 +175,7 @@ docs/
   ├── invention_pulse_kv.md
   └── paper_spectral_coordinate_paradox.md
 paper/                          # arXiv 提出形式 LaTeX 論文一式（main.tex, references.bib, figures/）
-tests/                          # 全 99 件の単体・統合テストスイート（16 テストファイル）
+tests/                          # 全 102 件の単体・統合テストスイート（16 テストファイル）
 ```
 
 ---

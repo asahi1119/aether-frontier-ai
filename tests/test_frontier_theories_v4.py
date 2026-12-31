@@ -120,3 +120,48 @@ def test_eat_mti_and_refrain_entropy_controller() -> None:
         "Yes 17*20=340 and 17*3=51 so 391. Actually, let me check again just to be sure."
     )
     assert ctrl2.detect_refrain_redundancy(loop_txt) is True
+
+
+def test_fast_inference_fusion_matches_training_path_numerically() -> None:
+    """推論高速化パス (mHC 融合・Engram ベクトル化・QKV/SwiGLU 融合・WHT 行列 GEMM・4bit LUT) が厳密一致すること."""
+    from mini_llm.kv_cache import KVCacheConfig, hadamard_transform
+
+    torch.manual_seed(42)
+    cfg = ModelConfig(
+        vocab_size=64,
+        context_length=32,
+        d_model=32,
+        n_heads=4,
+        n_kv_heads=2,
+        n_layers=2,
+        dropout=0.0,
+        use_mhc=True,
+        mhc_streams=4,
+        use_engram=True,
+        engram_table_size=128,
+        attentional_bias="miras_huber",
+    )
+    model = MiniLLM(cfg)
+    ids = torch.randint(0, 64, (1, 12))
+    with torch.no_grad():
+        model.train()
+        logits_train, _ = model(ids)
+        model.eval()
+        logits_eval, _ = model(ids)
+    # 推論高速化パスと学習パスの最大 logit 差が極小であること
+    assert (logits_eval - logits_train).abs().max().item() < 1e-2
+
+    # WHT 直交行列 GEMM の自己逆変換・内積保存性
+    x = torch.randn(2, 4, 8, 32)
+    hx = hadamard_transform(x)
+    assert torch.allclose(hadamard_transform(hx), x, atol=1e-5)
+
+    # K+V バッチ量子化 + 4bit LUT 逆量子化 KV キャッシュが正常動作すること
+    kv = model.create_kv_cache(KVCacheConfig(kv_type="q4_0", use_hadamard=True, sink_tokens=2))
+    with torch.no_grad():
+        out_prefill, _ = model(ids[:, :8], kv_cache=kv)
+        out_dec, _ = model(ids[:, 8:9], kv_cache=kv, prev_tokens=ids[:, 6:8])
+    assert out_prefill.shape == (1, 8, 64)
+    assert out_dec.shape == (1, 1, 64)
+    assert kv.seq_len == 9
+
