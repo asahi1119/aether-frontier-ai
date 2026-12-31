@@ -20,12 +20,22 @@ import time
 from pathlib import Path
 from typing import Any
 
-from mini_llm.frontier.l3_worker import load_l3_knowledge_items, run_continual_queue_training
+from mini_llm.frontier.l3_worker import (
+    load_l3_knowledge_items,
+    retrieve_l3_knowledge_for_prompt,
+    run_continual_queue_training,
+)
 from mini_llm.frontier.sandbox import run_python_sandbox
+
+_LOGOS_OOD_CANARIES: tuple[str, ...] = (
+    "明日の札幌の天気と美味しい味噌ラーメンの作り方を教えて",
+    "日本の歴代総理大臣と平安時代の文学作品について解説して",
+    "サッカーのオフサイドルールとワールドカップ開催年を教えて",
+)
 
 
 class SleepEvolutionEngine:
-    """失敗・自己修復ログから検証済み教訓を自動抽出し、Zero-Replay L3 焼き込みを行う睡眠進化エンジン."""
+    """失敗・自己修復ログから検証済み教訓を自動抽出し、LOGOS Fail-Closed ゲート付きで Zero-Replay L3 焼き込みを行う."""
 
     def __init__(self, workspace_root: Path | str) -> None:
         self.workspace_root = Path(workspace_root).resolve()
@@ -33,6 +43,84 @@ class SleepEvolutionEngine:
         self.app_dir.mkdir(parents=True, exist_ok=True)
         self.lessons_path = self.app_dir / "sleep_lessons.jsonl"
         self.log_path = self.app_dir / "sleep_evolution_log.json"
+        self.releases_path = self.app_dir / "logos_releases.json"
+
+    def _load_releases(self) -> list[dict[str, Any]]:
+        if not self.releases_path.is_file():
+            return []
+        try:
+            data = json.loads(self.releases_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def _save_releases(self, releases: list[dict[str, Any]]) -> None:
+        self.releases_path.write_text(json.dumps(releases[-50:], indent=2, ensure_ascii=False), encoding="utf-8")
+
+    def _run_logos_holdout_and_ood_gate(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """LOGOS Fail-Closed 回帰ゲート: 既統合の全検証済みコード教訓と OOD 誤発火ゼロを検証する."""
+        holdout_passed = 0
+        holdout_failed_ids: list[str] = []
+        for idx, r in enumerate(rows):
+            if not r.get("consolidated"):
+                continue
+            code = str(r.get("code", "")).strip()
+            tests = str(r.get("tests", "")).strip()
+            if not code or not tests:
+                continue
+            sbx = run_python_sandbox(code + "\n\n" + tests + "\n", timeout_s=5.0)
+            if sbx.passed:
+                holdout_passed += 1
+            else:
+                holdout_failed_ids.append(str(r.get("id", idx)))
+
+        # OOD カナリア誤発火検査（無関係な一般質問で L3 知識が誤ってヒットしないこと）
+        ood_false_hits = 0
+        for canary in _LOGOS_OOD_CANARIES:
+            hits = retrieve_l3_knowledge_for_prompt(self.workspace_root, canary, top_k=2, include_pending=False)
+            if hits:
+                ood_false_hits += 1
+
+        gate_ok = (len(holdout_failed_ids) == 0) and (ood_false_hits == 0)
+        return {
+            "gate_ok": gate_ok,
+            "holdout_passed": holdout_passed,
+            "holdout_failed": len(holdout_failed_ids),
+            "holdout_failed_ids": holdout_failed_ids,
+            "ood_false_hits": ood_false_hits,
+            "ood_canaries": len(_LOGOS_OOD_CANARIES),
+        }
+
+    def rollback_to_version(self, target_version: int) -> dict[str, Any]:
+        """LOGOS バージョン管理: 指定バージョン時点へ sleep_lessons と archived L3 知識を安全にロールバックする."""
+        releases = self._load_releases()
+        rec = next((r for r in releases if int(r.get("version", -1)) == int(target_version)), None)
+        if rec is None:
+            return {"ok": False, "error": f"バージョン v{target_version} が見つかりません。"}
+
+        snap_ids = set(rec.get("consolidated_lesson_ids", []))
+        rows = self._load_lessons()
+        for r in rows:
+            if str(r.get("id", "")) in snap_ids:
+                r["consolidated"] = True
+            else:
+                r["consolidated"] = False
+                r.pop("consolidated_at", None)
+        self._save_lessons(rows)
+
+        arch_path = self.app_dir / "continual_queue_archived.jsonl"
+        snap_arch_lines = int(rec.get("archived_line_count", 0))
+        if arch_path.is_file():
+            cur_lines = arch_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            kept = cur_lines[:snap_arch_lines]
+            arch_path.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8")
+
+        return {
+            "ok": True,
+            "rolled_back_to": int(target_version),
+            "restored_consolidated_count": len(snap_ids),
+            "restored_archived_lines": snap_arch_lines,
+        }
 
     def _load_lessons(self) -> list[dict[str, Any]]:
         if not self.lessons_path.is_file():
@@ -86,12 +174,15 @@ class SleepEvolutionEngine:
             except Exception:
                 history = []
         l3_trained = load_l3_knowledge_items(self.workspace_root, include_pending=False)
+        releases = self._load_releases()
         return {
             "pending_lessons": len(pending),
             "consolidated_lessons": len(done),
             "total_sleep_cycles": len(history),
             "last_cycle": history[-1] if history else None,
             "l3_trained_knowledge_count": len(l3_trained),
+            "logos_version": int(releases[-1]["version"]) if releases else 0,
+            "logos_releases": len(releases),
         }
 
     def run_sleep_cycle(
@@ -148,8 +239,12 @@ class SleepEvolutionEngine:
                 "rejected_ids": rejected_ids,
             }
 
-        # 検証通過済み教訓を L3 キューへ追記して即座に S²-AdaptiveOrthoSlot 焼き込み
+        # LOGOS Fail-Closed 用ロールバックスナップショットを取得してから焼き込みを試行
         q_path = self.app_dir / "continual_queue.jsonl"
+        arch_path = self.app_dir / "continual_queue_archived.jsonl"
+        prev_q_text = q_path.read_text(encoding="utf-8", errors="replace") if q_path.is_file() else ""
+        prev_arch_text = arch_path.read_text(encoding="utf-8", errors="replace") if arch_path.is_file() else ""
+
         with q_path.open("a", encoding="utf-8") as fh:
             for item in verified_entries:
                 fh.write(json.dumps(item, ensure_ascii=False) + "\n")
@@ -159,27 +254,62 @@ class SleepEvolutionEngine:
             mode=mode,
             round_label=label or f"sleep_evolve_{int(time.time())}",
         )
-        # 学習・アーカイブが確実に成功したときだけ consolidated=True を確定（失敗時は未統合のまま再試行可能）
-        if train_res.get("ok"):
+
+        # LOGOS Fail-Closed 検証: 学習成功 + 既存 Hold-out 全通過 + OOD 誤発火ゼロ の全条件を要求
+        logos_gate = self._run_logos_holdout_and_ood_gate(rows)
+        promoted = bool(train_res.get("ok")) and bool(logos_gate["gate_ok"])
+        logos_version = 0
+        rolled_back = False
+
+        if promoted:
             now_ts = time.time()
             for idx in verified_row_indices:
                 rows[idx]["consolidated"] = True
                 rows[idx]["consolidated_at"] = now_ts
             self._save_lessons(rows)
 
+            releases = self._load_releases()
+            logos_version = (int(releases[-1]["version"]) + 1) if releases else 1
+            cur_arch_lines = (
+                len(arch_path.read_text(encoding="utf-8", errors="replace").splitlines())
+                if arch_path.is_file()
+                else 0
+            )
+            releases.append(
+                {
+                    "version": logos_version,
+                    "timestamp": now_ts,
+                    "mode": mode,
+                    "added_lesson_ids": [str(rows[i].get("id", i)) for i in verified_row_indices],
+                    "consolidated_lesson_ids": [str(r.get("id", "")) for r in rows if r.get("consolidated")],
+                    "archived_line_count": cur_arch_lines,
+                    "logos_gate": logos_gate,
+                    "cartridge_path": train_res.get("cartridge_path", ""),
+                }
+            )
+            self._save_releases(releases)
+        else:
+            # Fail-Closed ロールバック: 劣化や失敗を検知したら L3 ストアを丸ごと直前状態へ巻き戻す
+            q_path.write_text(prev_q_text, encoding="utf-8")
+            arch_path.write_text(prev_arch_text, encoding="utf-8")
+            rolled_back = True
+
         cycle_rec = {
-            "ok": bool(train_res.get("ok")),
+            "ok": promoted,
             "timestamp": time.time(),
             "mode": mode,
             "simulation_mode": mode == "fast_session",
-            "weight_updated": mode == "hf_1.7b" and bool(train_res.get("ok")),
+            "weight_updated": mode == "hf_1.7b" and promoted,
+            "logos_version": logos_version,
+            "logos_gate": logos_gate,
+            "rolled_back": rolled_back,
             "verified": len(verified_entries),
             "rejected": len(rejected_ids),
             "rejected_ids": rejected_ids,
             "round_count": train_res.get("round_count", 0),
             "collision_rate": train_res.get("collision_rate", 0.0),
             "slot_occupancy": train_res.get("slot_occupancy", 0.0),
-            "cartridge_path": train_res.get("cartridge_path", ""),
+            "cartridge_path": train_res.get("cartridge_path", "") if promoted else "",
             "elapsed_s": round(time.perf_counter() - t0, 2),
         }
 

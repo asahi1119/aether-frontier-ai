@@ -4,7 +4,7 @@
 
 - **Web ポートフォリオ（GitHub Pages 対応）**: [docs/index.html](index.html)
 - **リポジトリトップ**: [README.md](../README.md)
-- **自動テスト**: `uv run pytest -v`（全 108 件 PASS・孤立コアモジュール 0 件）
+- **自動テスト**: `uv run pytest -v`（全 112 件 PASS・孤立コアモジュール 0 件）
 
 ---
 
@@ -71,7 +71,10 @@
 - **`Strata-OrthoSlot`（Hot-Expert 動的 VRAM キャッシュ × 三重直交ゼロ忘却継続学習）**: 64〜256 エキスパート級 MoE 向けに、単一の OOD 発火率シグナルで **「Hot-Core の VRAM 永久ピン留め（高速化＆保護）」** と **「RAM 側休眠エキスパートへの 0% 衝突 L3 焼き込み」** を同時最適化（[expert_orthoslot.py](../src/mini_llm/frontier/expert_orthoslot.py)）。RTX 4070 実測（64-Exp・1GB/層・VRAM 上限 8/64 = **87.5% 削減**）で LRU スラッシングを突破し **ヒット率 `31.4% → 44.2%`・PCIe 転送 1.79× 削減・1.50× 高速化**、同時に 8R Zero-Replay 継続学習で **R1 忘却 114.2× 削減・OOD ドリフト 81.0× 削減** を実証。
 - **Strata 3階層エンジン連携（[strata_backend.py](../src/mini_llm/frontier/strata_backend.py)）**: `Niko1221/Strata` の OpenAI 互換 API を自動検出・SSE ストリーミング接続し、`mini-llm-app` の UI・CLI（`--backend strata`）から L1/L3 記憶・4K 狙撃・Python 検算司令塔と融合利用可能。
 - **Aether v4.0 最先端 4 大理論パック（[frontier_theories.py](../src/mini_llm/frontier_theories.py)）**: DeepSeek **`mHC`**（Sinkhorn-Knopp Birkhoff 多面体射影：16層非制約 HC `1,870×` 爆発を `1.0000×` 安定化）、DeepSeek **`Engram`**（$O(1)$ N-Gram 条件付き記憶：Val Loss `-14.7%`）、Google **`MIRAS` Huber × `S²-Slot`**（18× 外れ値スパイク下の記憶ドリフト **75.8× 削減**）、**`EAT + MTI + REFRAIN`**（実機 `Qwen3-1.7B` 220t 予算で過思考打ち切り `0/6` → **`6/6`・トークン `-47.4%`・`1.96×` 高速化**）を `MiniLLM` / `NeuralMemory` / `AetherNativeBackend` / `UniversalAgent` へ本接続。
-- **Aether v5.2 Full Overdrive & 3-AI 合同監査（[overdrive.py](../src/mini_llm/frontier/overdrive.py) / [sleep_evolution.py](../src/mini_llm/frontier/sleep_evolution.py) / [neural_memory.py](../src/mini_llm/neural_memory.py)）**: Claude Opus 5.5・GPT-6.3 Astra との 3 者監査を経て、AST 複数行テスト・同一コード隔離禁止・4 値判定（`PASS/INCONCLUSIVE/FAIL/NO_TESTS`）・単一プロセス一括検証（**5.39× 高速化**）を統合。同一実行 12 難問ブラインド比較で初稿 **`7/12 (58.3%) → 9/12 (75.0%, +2純増・0改悪)`** かつ **自己判定と公式外部テスト 12/12 完全一致（偽合格率 FPR `0.0%`・偽陰性率 FNR `0.0%`）** を実証。さらに Titans のトークン選択的書き込みゲートで Attention 不可視チャンク跨ぎ想起 **`ΔNLL = -0.0962`**・`s2_slot` 20 ステップ張り付き `0.0%`、Engram 増分ズレ **`3.67e-5`**、KV 退避 RoPE 修正（PPL `68.28 → 64.88`）、LAN 無認証危険 POST 遮断も完了。
+- **Aether v5.3 Full Overdrive × 富士通・市川研 2026 4大技術統合（[overdrive.py](../src/mini_llm/frontier/overdrive.py) / [kv_cache.py](../src/mini_llm/kv_cache.py) / [arc_memory.py](../src/mini_llm/frontier/arc_memory.py) / [sleep_evolution.py](../src/mini_llm/frontier/sleep_evolution.py)）**:
+  - **`LLM-as-an-Improver` (VRR)**: 局所修復行き詰まり時に初稿を隠して別アルゴリズムでゼロから書き直す Fresh Alternative Branch＋再選択を統合。同一条件 12 難問 `7/12 → 9/12`（FPR/FNR `0.0%`）に加え、難問 3 問集中再検証で最難関区間 DP `burst_balloons` も突破（偽合格ゼロ維持）。
+  - **`HayateQuant` 風 Folded-2D K4/V2 KV 圧縮**: 2D 標準正規分布最適 1+5+10 コードブック（2-bit スカラー比 MSE `-7.35%`）と K/V 非対称配分により、実パック KV メモリを `q4_0` 比さらに **-20.4% 削減（FP16 比 4.19× 圧縮）**。
+  - **`ARC` 無劣化 ID 圧縮記憶 & `LOGOS` Fail-Closed 睡眠進化**: 長距離エージェントの古い巨大ツール出力を不変 ID へ退避し `recall_arc` で 1 文字も劣化させず復元。睡眠進化は固定 Hold-out＋OOD カナリア通過時のみバージョン昇格・異常時自動ロールバックに対応。
 - **プロダクト統合（`mini-llm-app` v5.0）**: Python 標準ライブラリのみで動作する HTTP + SSE サーバー（[server.py](../src/mini_llm/frontier/server.py)）とブラウザ UI（[index.html](../src/mini_llm/frontier/web/index.html)）に、**`AetherNativeBackend`**（`.aether1b` L3 カートリッジ自動ホットスワップ × `PulseKV v2` 14.2× 長文圧縮）、`StrataBackend`、`UniversalAgent` への L3 学習済み記憶の自動想起注入、`--backend auto` ゼロクラッシュ自動起動、Spatial PHOTON v2 4K 質問の会話履歴自動保存を完全統合。
 
 ---
@@ -82,5 +85,5 @@
 |---|---|
 | 言語・基盤 | Python 3.12, PyTorch 2.11 (CUDA 12.8), NumPy, Pillow |
 | LLM / VLM 研究 | Transformers (`Qwen3-1.7B`, `Qwen3.5-4B`, `Qwen4-35B-A3B`), GQA, RoPE, SwiGLU, Walsh-Hadamard 4-bit KV, Meta-TTT / Titans, RLVR |
-| アプリ・テスト | Python `ThreadingHTTPServer` + SSE, Vanilla HTML/CSS/JS, `pytest` (108/108 PASS), LaTeX (arXiv 形式) |
+| アプリ・テスト | Python `ThreadingHTTPServer` + SSE, Vanilla HTML/CSS/JS, `pytest` (112/112 PASS), LaTeX (arXiv 形式) |
 | 計算環境 | ローカル NVIDIA GeForce RTX 4070 (12GB VRAM) 1 枚 |

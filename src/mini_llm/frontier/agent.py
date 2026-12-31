@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 from typing import Iterator
 
+from mini_llm.frontier.arc_memory import ARCArchive
 from mini_llm.frontier.backends import LLMBackend
 from mini_llm.frontier.l3_worker import retrieve_l3_knowledge_for_prompt
 from mini_llm.frontier.memory import MemoryStore
@@ -183,6 +184,7 @@ class UniversalAgent:
         t0 = time.perf_counter()
         opus_mode = thinking_mode == "opus"
         doc_index = build_doc_index(documents or [])
+        arc_archive = ARCArchive(compact_threshold=650)
         tools = ToolRegistry(
             memory_store=self.memory_store,
             doc_index=doc_index,
@@ -191,6 +193,7 @@ class UniversalAgent:
             workspace_root=self.workspace_root,
             enable_workspace=enable_workspace,
             enable_workspace_edit=enable_workspace_edit,
+            arc_archive=arc_archive,
         )
 
         system_prompt = self._build_system_prompt(
@@ -227,6 +230,7 @@ class UniversalAgent:
         python_verified_already = False
         adaptive_ctrl = EntropyAdaptiveController()
         refrain_warnings = 0
+        tool_result_msg_indices: list[tuple[int, str]] = []
 
         for step in range(self.max_tool_steps + 1):
             use_think = self.decide_thinking(thinking_mode, user_message, step)
@@ -478,6 +482,16 @@ class UniversalAgent:
                     "content": f"ツール `{t_name}` の実行結果 ({'成功' if outcome.ok else '失敗'}){last_hint}:\n{outcome.output}",
                 }
             )
+            if t_name != "recall_arc":
+                tool_result_msg_indices.append((len(messages) - 1, t_name))
+                # ARC (Addressable Recall Compaction): 直前の最新ツール出力は生で残し、
+                # 1 ステップ以上前の巨大な古いツール出力だけ ID 付き引用スタブへ無劣化退避してコンテキスト爆発を防ぐ
+                for old_idx, old_name in tool_result_msg_indices[:-1]:
+                    old_txt = messages[old_idx]["content"]
+                    if "[ARC:" not in old_txt and len(old_txt) > arc_archive.compact_threshold:
+                        stub, ent = arc_archive.compact_message_if_large(old_txt, source=old_name)
+                        if ent is not None:
+                            messages[old_idx]["content"] = f"ツール `{old_name}` の過去結果（ARC 無劣化圧縮済）:\n{stub}"
 
         yield {
             "type": "done",
@@ -485,5 +499,6 @@ class UniversalAgent:
             "thinking": "\n\n---\n\n".join(all_thinking),
             "tools_used": tools_used,
             "refrain_warnings": refrain_warnings,
+            "arc_stats": arc_archive.stats(),
             "elapsed_s": round(time.perf_counter() - t0, 2),
         }

@@ -175,7 +175,7 @@
     <div class="pills">
       <span class="pill">Python 3.12 / PyTorch CUDA</span>
       <span class="pill">RTX 4070 (12GB VRAM)</span>
-      <span class="pill">108 / 108 Pytest PASS</span>
+      <span class="pill">112 / 112 Pytest PASS</span>
       <span class="pill">arXiv LaTeX Paper Ready</span>
       <span class="pill">Zero-Replay Continual Learning</span>
     </div>
@@ -302,10 +302,16 @@
             <td class="num">KV 19.2×↓ / 速度 2.34×↑</td>
           </tr>
           <tr class="hl">
-            <td>Overdrive v5.2 厳密ブラインド (35B, 同一条件12難問)</td>
+            <td>HayateQuant風 Folded-2D K4/V2 KV (Aether-Titan-v4)</td>
+            <td>f16 477KB · q4_0 142.8KB · 2bit-Scalar MSE 0.1123</td>
+            <td><strong>Hayate 113.7KB (4.19×実パック) · 2D MSE 0.1041</strong></td>
+            <td class="num">q4比 -20.4% / MSE -7.35%</td>
+          </tr>
+          <tr class="hl">
+            <td>Overdrive v5.3 × VRR (35B, 厳密ブラインド+難問3問)</td>
             <td>同一実行 初稿: 7/12 (58.3%)</td>
-            <td><strong>Overdrive v5.2: 9/12 (75.0%, +2/0改悪) · 偽合格0% / 偽陰性0%</strong></td>
-            <td class="num">判定一致 12/12 (100%)</td>
+            <td><strong>Overdrive: 9/12 (FPR/FNR 0%) + 難問区間DP突破</strong></td>
+            <td class="num">判定一致 12/12 / 偽合格0%</td>
           </tr>
           <tr class="hl">
             <td>全部盛り自作脳 Aether-Titan-v4 (mHC+Engram+MIRAS+WHT)</td>

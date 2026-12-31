@@ -20,6 +20,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+from mini_llm.frontier.arc_memory import ARCArchive
 from mini_llm.frontier.memory import MemoryStore
 from mini_llm.frontier.sandbox import run_python_sandbox
 from mini_llm.retrieval import DocumentIndex
@@ -130,6 +131,7 @@ class ToolRegistry:
         workspace_root: str | Path | None = None,
         enable_workspace: bool = False,
         enable_workspace_edit: bool = False,
+        arc_archive: ARCArchive | None = None,
     ) -> None:
         self.memory_store = memory_store
         self.doc_index = doc_index
@@ -139,6 +141,7 @@ class ToolRegistry:
         self.workspace_root = Path(workspace_root).resolve() if workspace_root else None
         self.enable_workspace = bool((enable_workspace or enable_workspace_edit) and self.workspace_root and self.workspace_root.is_dir())
         self.enable_workspace_edit = bool(enable_workspace_edit and self.workspace_root and self.workspace_root.is_dir())
+        self.arc_archive = arc_archive
         self._backup_stack: list[tuple[Path, Path | None]] = []
 
     def _safe_ws_path(self, rel_path: str, for_write: bool = False) -> Path | None:
@@ -216,6 +219,10 @@ class ToolRegistry:
             )
             lines.append(
                 '- `doc_grep`: {"pattern": "語1|語2"} — 添付文書から文字列一致する行を検索する（ARC検索）'
+            )
+        if self.arc_archive is not None:
+            lines.append(
+                '- `recall_arc`: {"arc_id": "arc_0001", "query": "任意キーワード", "offset": 0, "limit": 2400} — ARC で圧縮退避された過去のツール出力原文を ID 指定で無劣化復元する'
             )
         lines.append(
             '- `memory_save`: {"content": "覚えておく事実", "category": "preference|project|fact"} — ユーザーの好みや重要な前提を長期記憶に保存する'
@@ -440,6 +447,18 @@ class ToolRegistry:
             if not hits:
                 return ToolOutcome(name, True, "一致する行がありません。別の語か doc_search を試してください。")
             return ToolOutcome(name, True, "\n".join(f"[{h.line_no}] {h.text}" for h in hits))
+
+        if name == "recall_arc":
+            if self.arc_archive is None:
+                return ToolOutcome(name, False, "ARC アーカイブが初期化されていません。")
+            aid = str(arguments.get("arc_id", "")).strip()
+            if not aid:
+                return ToolOutcome(name, False, "arc_id を指定してください。")
+            q = str(arguments.get("query", ""))
+            off = int(arguments.get("offset", 0))
+            lim = int(arguments.get("limit", 2400))
+            ok, text = self.arc_archive.recall(aid, query=q, offset=off, limit=lim)
+            return ToolOutcome(name, ok, text)
 
         if name == "memory_save":
             content = str(arguments.get("content", "")).strip()

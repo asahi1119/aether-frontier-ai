@@ -47,6 +47,14 @@ REPAIR_SYS_PROMPT = (
     "1 つの ```python ... ``` コードブロックで出力してください。部分的な差分ではなく完全なコードを書くこと。"
 )
 
+VRR_FRESH_ALT_SYS_PROMPT = (
+    "あなたは競技プログラミングのグランドマスターです（LLM-as-an-Improver / Fresh-Approach モード）。\n"
+    "以前の実装アプローチはテスト失敗により行き詰まりました。過去のコードには一切引きずられず、\n"
+    "問題仕様と『何が落ちたか』の検証フィードバックだけを踏まえ、完全に別のアルゴリズム・データ構造\n"
+    "（例: 再帰メモ化↔ボトムアップ区間DP、再帰下降パーサ↔Shunting-Yard、NFA/メモ化DPなど）で\n"
+    "ゼロからクリーンな Python 3 実装を 1 つの ```python ... ``` ブロックで書いてください。"
+)
+
 
 @dataclass
 class OverdriveAttempt:
@@ -74,6 +82,9 @@ class OverdriveResult:
     quarantined_count: int = 0
     recalled_lessons: int = 0
     draft_code: str = ""
+    vrr_fresh_used: bool = False
+    vrr_fresh_won: bool = False
+    candidates_evaluated: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -84,6 +95,9 @@ class OverdriveResult:
             "verdict": self.verdict,
             "quarantined_count": self.quarantined_count,
             "recalled_lessons": self.recalled_lessons,
+            "vrr_fresh_used": self.vrr_fresh_used,
+            "vrr_fresh_won": self.vrr_fresh_won,
+            "candidates_evaluated": self.candidates_evaluated,
             "repairs_used": self.repairs_used,
             "attempts": [
                 {
@@ -313,6 +327,7 @@ class StrataOverdriveSolver:
         max_tokens: int = 1280,
         enable_thinking_on_repair: bool = True,
         adaptive_repair_thinking: bool = True,
+        enable_vrr_fresh_branch: bool = True,
         sleep_workspace: Path | None = None,
     ) -> None:
         self.backend = backend
@@ -320,6 +335,7 @@ class StrataOverdriveSolver:
         self.max_tokens = max_tokens
         self.enable_thinking_on_repair = enable_thinking_on_repair
         self.adaptive_repair_thinking = adaptive_repair_thinking
+        self.enable_vrr_fresh_branch = enable_vrr_fresh_branch
         self.sleep_workspace = sleep_workspace
 
     def solve(
@@ -434,6 +450,9 @@ class StrataOverdriveSolver:
         repairs_used = 0
         had_initial_failure = not ok
         total_quarantined = 0
+        vrr_fresh_used = False
+        vrr_fresh_won = False
+        candidates_evaluated = 1
 
         for r in range(1, self.max_repairs + 1):
             if ok or cur_verdict == "NO_TESTS":
@@ -449,14 +468,15 @@ class StrataOverdriveSolver:
                 "原因を特定し、エッジケース・仕様をすべて満たす完全な修正済みコードを出力してください。"
             )
             # 段階的エスカレーション: 初回修復 (r==1) は明確な Traceback があるので思考OFFで即答修復し、
-            # それでも落ちた難問だけ r>=2 で深思考 (thinking) を解禁して速度と正解率を両立する。
+            # それでも落ちた難問だけ r>=2 で深思考 (thinking) を解禁。思考でコードが途切れないよう予算を自動拡張。
             use_think = self.enable_thinking_on_repair and (not self.adaptive_repair_thinking or r >= 2)
+            rep_budget = max(self.max_tokens * 2, 2048) if use_think else self.max_tokens
             rep_res = self.backend.generate(
                 messages=[
                     {"role": "system", "content": REPAIR_SYS_PROMPT},
                     {"role": "user", "content": repair_prompt},
                 ],
-                max_tokens=self.max_tokens,
+                max_tokens=rep_budget,
                 temperature=0.15 if r >= 2 else 0.0,
                 seed=42 + r * 37,
                 enable_thinking=use_think,
@@ -464,6 +484,7 @@ class StrataOverdriveSolver:
             if ctrl.detect_refrain_redundancy(rep_res.text):
                 refrain_hit = True
             cand_code = _extract_best_code(rep_res.text)
+            candidates_evaluated += 1
             # ブラインドモード時は、AST が異なる 2 実装が同じ実測値で落ちる assert を「隔離候補」として除外。
             # ※同一コード (ast.dump 一致) は隔離禁止。さらに隔離で通過した場合は INCONCLUSIVE 扱い（睡眠学習禁止）！
             scored_from_quarantine = False
@@ -528,6 +549,58 @@ class StrataOverdriveSolver:
             cur_code = cand_code
             cur_err = c_err
             ok = c_ok
+
+            # ★ LLM-as-an-Improver (VRR: Verify-Repair-Reselect, arXiv:2609.19515):
+            # 局所修復でも突破できない難問 (r >= 2 かつ未通過) では、初稿の袋小路コードを見せずに
+            # 「問題仕様＋過去の検証失敗フィードバック」だけから完全別アルゴリズムでゼロから書き直して再選択！
+            if self.enable_vrr_fresh_branch and (not ok) and r >= 2:
+                vrr_fresh_used = True
+                t_f = time.perf_counter()
+                fresh_prompt = (
+                    f"【問題仕様】\n{problem_prompt}\n\n"
+                    f"{recalled_lessons_block}"
+                    f"【通過させるべき検証テスト】\n```python\n{self_tests_src}\n```\n\n"
+                    f"【別実装で起きた失敗ポイント（この落とし穴を回避すること）】\n```\n{c_err}\n```\n\n"
+                    "上記の失敗を回避できるよう、完全に新しいアプローチ・アルゴリズムでゼロから実装してください。"
+                )
+                # Fresh Branch は思考トークン枯渇による空コードを防ぐため非思考＋高多様性で完全コードを生成
+                fresh_res = self.backend.generate(
+                    messages=[
+                        {"role": "system", "content": VRR_FRESH_ALT_SYS_PROMPT},
+                        {"role": "user", "content": fresh_prompt},
+                    ],
+                    max_tokens=self.max_tokens,
+                    temperature=0.35,
+                    seed=777 + r * 53,
+                    enable_thinking=False,
+                )
+                if ctrl.detect_refrain_redundancy(fresh_res.text):
+                    refrain_hit = True
+                fresh_code = _extract_best_code(fresh_res.text)
+                if fresh_code and not _ast_equivalent(fresh_code, best_code):
+                    candidates_evaluated += 1
+                    f_ok, f_p, f_t, f_err = _score_code_against_tests(fresh_code, test_lines)
+                    attempts.append(
+                        OverdriveAttempt(
+                            round_idx=r,
+                            stage=f"vrr_fresh_{r}",
+                            passed_self_tests=f_ok,
+                            passed_asserts=f_p,
+                            total_asserts=f_t,
+                            elapsed_s=round(time.perf_counter() - t_f, 2),
+                            error_excerpt=f_err,
+                        )
+                    )
+                    fresh_score = (1 if f_ok else 0, f_p)
+                    if fresh_score > best_score or (f_ok and not ok):
+                        best_score = fresh_score
+                        best_code = fresh_code
+                        best_raw = fresh_res.text
+                        cur_code = fresh_code
+                        cur_err = f_err
+                        ok = f_ok
+                        vrr_fresh_won = True
+
             cur_verdict = ("INCONCLUSIVE" if (ok and total_quarantined > 0) else ("PASS" if ok else "FAIL"))
 
         if cur_verdict != "NO_TESTS":
@@ -570,4 +643,7 @@ class StrataOverdriveSolver:
             quarantined_count=total_quarantined,
             recalled_lessons=recalled_count,
             draft_code=initial_draft_code,
+            vrr_fresh_used=vrr_fresh_used,
+            vrr_fresh_won=vrr_fresh_won,
+            candidates_evaluated=candidates_evaluated,
         )
