@@ -153,28 +153,35 @@ def select_pulse_kv_indices(
                 win_mean = F.conv1d(mid_s.view(1, 1, -1), tri).view(-1)
                 n_pos = int(win_mean.numel())
                 pos_w = torch.linspace(0.82, 1.0, steps=n_pos, device=dev) if n_pos > 1 else torch.ones(1, device=dev)
-                scores = (win_mean * pos_w).clone()
-
-                selected_mask = torch.zeros(mid_len, dtype=torch.bool, device=dev)
+                # NMS ループでの毎ステップ GPU↔CPU .item() 同期を撤廃し、1 回だけ CPU 転送して高速選択
+                scores_cpu = (win_mean * pos_w).detach().cpu().tolist()
+                selected_flags = [False] * mid_len
                 chosen_count = 0
-                neg_inf = float("-inf")
+                half_win = win // 2
                 while chosen_count < mid_budget:
-                    best_i = int(torch.argmax(scores).item())
-                    if float(scores[best_i].item()) <= -1e8:
+                    best_i = -1
+                    best_v = -1e8
+                    for idx_p, val_p in enumerate(scores_cpu):
+                        if val_p > best_v:
+                            best_v = val_p
+                            best_i = idx_p
+                    if best_i < 0:
                         break
-                    s0, s1 = best_i, best_i + win
-                    new_slots = (~selected_mask[s0:s1]).nonzero(as_tuple=False).squeeze(-1) + s0
-                    rem = mid_budget - chosen_count
-                    if new_slots.numel() > rem:
-                        new_slots = new_slots[:rem]
-                    selected_mask[new_slots] = True
-                    chosen_count += int(new_slots.numel())
+                    s0, s1 = best_i, min(mid_len, best_i + win)
+                    for pos_k in range(s0, s1):
+                        if not selected_flags[pos_k]:
+                            selected_flags[pos_k] = True
+                            chosen_count += 1
+                            if chosen_count >= mid_budget:
+                                break
                     # NMS: 選択済み窓と大きく重複する近傍開始位置を抑制
-                    sup_l = max(0, best_i - (win // 2))
-                    sup_r = min(n_pos, best_i + (win // 2) + 1)
-                    scores[sup_l:sup_r] = neg_inf
+                    sup_l = max(0, best_i - half_win)
+                    sup_r = min(n_pos, best_i + half_win + 1)
+                    for sup_k in range(sup_l, sup_r):
+                        scores_cpu[sup_k] = -1e9
 
-                mid_idx = mid_start + selected_mask.nonzero(as_tuple=False).squeeze(-1)
+                sel_pos = [mid_start + i for i, flag in enumerate(selected_flags) if flag]
+                mid_idx = torch.tensor(sel_pos, dtype=torch.long, device=dev)
         else:
             raise ValueError(f"未知の KV 圧縮モード: {mode}")
         keep_parts.append(mid_idx)
@@ -185,13 +192,16 @@ def select_pulse_kv_indices(
     keep_idx = torch.unique(torch.cat(keep_parts, dim=0), sorted=True)
     kept_len = int(keep_idx.numel())
     tok_comp = round(float(seq_len) / max(1.0, float(kept_len)), 2)
-    # FP16(16bit) -> WHT q4_0(約4.5bit/elem = 3.55x) との掛け算実効メモリ圧縮倍率
+    # 注意: simulate_wht_q4_0_roundtrip は量子化→復元後の元 dtype テンソルを保持するため、
+    # 実テンソル上のバイト圧縮率は tok_comp。実パック q4_0 時 (3.55x) は理論値として分離明記する。
     quant_mult = 3.55 if cfg.quantize_wht_q4 else 1.0
     return keep_idx, {
         "mode": mode,
         "orig_len": seq_len,
         "kept_len": kept_len,
         "token_compression": tok_comp,
+        "actual_byte_compression": tok_comp,
+        "theoretical_q4_byte_compression": round(tok_comp * quant_mult, 2),
         "effective_byte_compression": round(tok_comp * quant_mult, 2),
         "quantize_wht_q4": cfg.quantize_wht_q4,
     }

@@ -737,9 +737,49 @@ def make_handler(state: AppState):
 
             self._send_json({"error": "Not Found"}, HTTPStatus.NOT_FOUND)
 
+        def _is_remote_sensitive_blocked(self, path: str) -> bool:
+            """LAN 公開 (`--host 0.0.0.0`) 時に、非ローカル端末からの無認証コード実行・学習・設定変更を遮断する."""
+            import os
+
+            sensitive_paths = {
+                "/api/run-python",
+                "/api/overdrive/solve",
+                "/api/sleep-evolve/run",
+                "/api/sleep-consolidate",
+                "/api/continual/train",
+                "/api/undo",
+                "/api/strata/connect",
+                "/api/switch-model",
+            }
+            if path not in sensitive_paths:
+                return False
+            client_ip = str(self.client_address[0] if self.client_address else "")
+            if client_ip in ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"):
+                return False
+            expected = os.environ.get("AETHER_API_TOKEN", "").strip()
+            if not expected:
+                return True
+            auth = str(self.headers.get("Authorization", "")).strip()
+            x_tok = str(self.headers.get("X-Aether-Token", "")).strip()
+            provided = auth[7:].strip() if auth.lower().startswith("bearer ") else x_tok
+            return provided != expected
+
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
+
+            if self._is_remote_sensitive_blocked(path):
+                self._send_json(
+                    {
+                        "ok": False,
+                        "error": (
+                            "セキュリティ保護: ローカルホスト以外からのコード実行・学習・モデル切替 API は既定でブロックされます。"
+                            "環境変数 AETHER_API_TOKEN を設定し Authorization: Bearer <token> で認証してください。"
+                        ),
+                    },
+                    HTTPStatus.FORBIDDEN,
+                )
+                return
 
             try:
                 data = self._read_json()

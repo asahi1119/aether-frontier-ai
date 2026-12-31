@@ -183,5 +183,117 @@ def test_overdrive_adaptive_thinking_escalation() -> None:
     solver = StrataOverdriveSolver(_EscalationBackend(), max_repairs=2, adaptive_repair_thinking=True)
     res = solver.solve("f(x) = 2x を実装せよ", external_test="assert f(3) == 6", use_external_as_oracle=True)
     assert res.self_tests_passed is True
+    assert res.verdict == "PASS"
     assert seen_thinking == [False, True]
+
+
+def test_overdrive_prevents_self_deception_handles_multiline_and_single_eval(tmp_path: Path) -> None:
+    """同一コードの誤隔離禁止・assert 0 件の NO_TESTS 判定・複数行テスト・副作用 1 回評価・隔離時の睡眠登録禁止を検証."""
+    from mini_llm.frontier.overdrive import (
+        _batch_eval_asserts_single_process,
+        _extract_clean_assert_lines,
+        _quarantine_miscomputed_asserts,
+    )
+
+    # 1. 同一コード (空白違いのみ) では正しい assert を隔離しない
+    bad_a = "def dbl(x):\n    return x\n"
+    bad_b = "def dbl(x):\n    # comment\n    return x\n"
+    kept, n_q = _quarantine_miscomputed_asserts(bad_a, bad_b, ["assert dbl(3) == 6"])
+    assert n_q == 0 and len(kept) == 1
+
+    # 2. assert 0 件は NO_TESTS で不合格
+    rep0 = _batch_eval_asserts_single_process("def f(): return 1", ["x = f()"])
+    assert rep0["all_ok"] is False and rep0["verdict"] == "NO_TESTS"
+
+    # 3. 複数行 for / 括弧 assert が AST 文単位で正常実行される
+    multi = "```python\nfor i in range(3):\n    assert dbl(i) == i * 2\nassert (\n    dbl(4) == 8\n)\n```"
+    stmts = _extract_clean_assert_lines(multi)
+    assert len(stmts) == 2
+    rep_m = _batch_eval_asserts_single_process("def dbl(x):\n    return x * 2\n", stmts)
+    assert rep_m["all_ok"] is True and rep_m["verdict"] == "PASS"
+
+    # 4. 副作用関数が capture_values=True でも二重評価されない
+    stateful = "calls = 0\ndef tick():\n    global calls\n    calls += 1\n    return calls\n"
+    rep_sf = _batch_eval_asserts_single_process(
+        stateful,
+        ["assert tick() == 999", "assert calls == 1"],
+        capture_values=True,
+    )
+    assert rep_sf["per_line"][0]["val"] == "1"
+    assert rep_sf["per_line"][1]["ok"] is True
+
+    # 5. 異なるコードで隔離が起きて見かけ全通過になっても verdict=INCONCLUSIVE かつ睡眠学習へ登録しない
+    class _QuarantineBackend(LLMBackend):
+        def generate(self, messages, **kwargs) -> GenerationResult:
+            sys_txt = messages[0].get("content", "")
+            if "QA エンジニア" in sys_txt:
+                return GenerationResult(text="```python\nassert f(1) == 2\nassert f(2) == 999\n```", elapsed_s=0.01, tokens=5)
+            if "熟練デバッガ" in sys_txt:
+                return GenerationResult(text="```python\ndef f(x):\n    return x + x\n```", elapsed_s=0.01, tokens=5)
+            return GenerationResult(text="```python\ndef f(x):\n    return x * 2\n```", elapsed_s=0.01, tokens=5)
+
+    solver = StrataOverdriveSolver(_QuarantineBackend(), max_repairs=1, sleep_workspace=tmp_path)
+    res_q = solver.solve("f(x) = 2x を実装せよ", problem_id="quarantine_guard")
+    assert res_q.quarantined_count == 1
+    assert res_q.verdict == "INCONCLUSIVE"
+    assert res_q.recorded_to_sleep is False
+
+
+def test_overdrive_recalls_verified_sleep_lessons_and_server_lan_guard(tmp_path: Path, monkeypatch) -> None:
+    """Overdrive が検証・統合済みの睡眠教訓だけを自動想起し、Web サーバーが非ローカル無認証 POST を 403 遮断すること."""
+    # 1. 睡眠教訓を 1 件統合し、別件の未学習キューは混入しないことを確認
+    eng = SleepEvolutionEngine(tmp_path)
+    eng.record_solved_lesson(
+        problem_id="parse_expr_rule",
+        question="parse_expr で負数のゼロ方向切り捨て除算 int(a / b) を使う",
+        verified_code="def trunc_div(a, b): return int(a / b)",
+        verification_tests="assert trunc_div(-7, 2) == -3",
+    )
+    cyc = eng.run_sleep_cycle(mode="fast_session")
+    assert cyc["ok"] is True and cyc["simulation_mode"] is True
+
+    # 未学習キューを直接 1 件追加（これは検索に混入してはいけない）
+    q_path = tmp_path / "data" / "app" / "continual_queue.jsonl"
+    q_path.write_text(
+        json.dumps({"q": "parse_expr 未学習ダミー", "a": "UNVERIFIED_SECRET_XYZ", "label": "pending"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    seen_repair_prompts: list[str] = []
+
+    class _RecallCheckBackend(LLMBackend):
+        def generate(self, messages, **kwargs) -> GenerationResult:
+            sys_txt = messages[0].get("content", "")
+            if "QA エンジニア" in sys_txt:
+                return GenerationResult(text="```python\nassert trunc_div(-7, 2) == -3\n```", elapsed_s=0.01, tokens=5)
+            if "熟練デバッガ" in sys_txt:
+                seen_repair_prompts.append(messages[-1]["content"])
+                return GenerationResult(text="```python\ndef trunc_div(a, b): return int(a / b)\n```", elapsed_s=0.01, tokens=5)
+            return GenerationResult(text="```python\ndef trunc_div(a, b): return a // b\n```", elapsed_s=0.01, tokens=5)
+
+    solver = StrataOverdriveSolver(_RecallCheckBackend(), max_repairs=1, sleep_workspace=tmp_path)
+    res = solver.solve("parse_expr 用の負数ゼロ方向切り捨て除算 trunc_div(a, b) を実装せよ", problem_id="recall_test")
+    assert res.verdict == "PASS"
+    assert res.recalled_lessons >= 1
+    assert seen_repair_prompts and "int(a / b)" in seen_repair_prompts[0]
+    assert "UNVERIFIED_SECRET_XYZ" not in seen_repair_prompts[0]
+
+    # 2. 非ローカル IP からの無認証 POST /api/overdrive/solve が 403 遮断され、トークン付きで許可されること
+    state = AppState(backend=_ScriptedRepairBackend(), backend_label="mock", data_dir=tmp_path / "app")
+    state.workspace_root = tmp_path
+    handler_cls = make_handler(state)
+
+    class _FakeHandler(handler_cls):
+        def __init__(self, ip: str, headers: dict[str, str]):
+            self.client_address = (ip, 50000)
+            self.headers = headers
+
+    monkeypatch.delenv("AETHER_API_TOKEN", raising=False)
+    assert _FakeHandler("127.0.0.1", {})._is_remote_sensitive_blocked("/api/overdrive/solve") is False
+    assert _FakeHandler("192.168.1.50", {})._is_remote_sensitive_blocked("/api/overdrive/solve") is True
+
+    monkeypatch.setenv("AETHER_API_TOKEN", "secret-token-123")
+    assert _FakeHandler("192.168.1.50", {"Authorization": "Bearer wrong"})._is_remote_sensitive_blocked("/api/overdrive/solve") is True
+    assert _FakeHandler("192.168.1.50", {"Authorization": "Bearer secret-token-123"})._is_remote_sensitive_blocked("/api/overdrive/solve") is False
+
 

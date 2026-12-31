@@ -212,12 +212,14 @@ class CausalSelfAttention(nn.Module):
             self.q_norm = None
             self.k_norm = None
         self._fused_qkv_w: torch.Tensor | None = None
+        self._fused_qkv_vers: tuple[int, int, int] = (-1, -1, -1)
         self._q_dim = self.n_heads * self.head_dim
         self._kv_dim = self.n_kv_heads * self.head_dim
 
     def train(self, mode: bool = True):
         if mode:
             self._fused_qkv_w = None
+            self._fused_qkv_vers = (-1, -1, -1)
         return super().train(mode)
 
     def forward(
@@ -237,14 +239,17 @@ class CausalSelfAttention(nn.Module):
             and not self.v_proj._forward_hooks
         )
         if use_fused:
+            qkv_vers = (self.q_proj.weight._version, self.k_proj.weight._version, self.v_proj.weight._version)
             if (
                 self._fused_qkv_w is None
+                or self._fused_qkv_vers != qkv_vers
                 or self._fused_qkv_w.device != x.device
                 or self._fused_qkv_w.dtype != x.dtype
             ):
                 self._fused_qkv_w = torch.cat(
                     (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight), dim=0
                 ).to(device=x.device, dtype=x.dtype).contiguous()
+                self._fused_qkv_vers = qkv_vers
             qkv = F.linear(x, self._fused_qkv_w)
             q, k, v = qkv.split((self._q_dim, self._kv_dim, self._kv_dim), dim=-1)
             q = q.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
@@ -271,8 +276,8 @@ class CausalSelfAttention(nn.Module):
         v_exp = repeat_kv(v, self.n_rep)
 
         total_kv_len = k_exp.size(2)
-        if kv_cache is None or pos_offset == 0:
-            # 通常学習または初回 Prefill: 高速な因果 SDPA
+        if kv_cache is None or (pos_offset == 0 and total_kv_len == seq_len):
+            # 通常学習または退避なしの初回 Prefill: 高速な因果 SDPA
             attn_out = F.scaled_dot_product_attention(
                 q,
                 k_exp,
@@ -282,7 +287,7 @@ class CausalSelfAttention(nn.Module):
                 is_causal=True,
             )
         elif seq_len == 1:
-            # 1トークンずつの自己回帰デコード: 全過去 KV を参照可能（マスク不要）
+            # 1トークンずつの自己回帰デコード: 保持されている全過去 KV（すべて pos <= pos_offset）を参照可能
             attn_out = F.scaled_dot_product_attention(
                 q,
                 k_exp,
@@ -292,10 +297,10 @@ class CausalSelfAttention(nn.Module):
                 is_causal=False,
             )
         else:
-            # チャンク追記（pos_offset > 0 かつ seq_len > 1）: 明示的な因果マスクを構築
+            # チャンク追記や退避後 Prefill: 保持トークンの厳密な絶対位置に基づく因果マスクを構築
             q_pos = torch.arange(pos_offset, pos_offset + seq_len, device=x.device).unsqueeze(1)
-            k_pos = torch.arange(total_kv_len, device=x.device).unsqueeze(0)
-            causal_mask = k_pos <= q_pos  # (T_q, T_kv) True=許可
+            k_pos_1d = kv_cache.positions if (kv_cache is not None and kv_cache.positions is not None) else torch.arange(total_kv_len, device=x.device)
+            causal_mask = k_pos_1d.to(device=x.device).unsqueeze(0) <= q_pos  # (T_q, T_kv) True=許可
             attn_out = F.scaled_dot_product_attention(
                 q,
                 k_exp,
@@ -320,10 +325,12 @@ class SwiGLU(nn.Module):
         self.down_proj = nn.Linear(config.d_ff, config.d_model, bias=False)
         self.dropout = nn.Dropout(config.dropout)
         self._fused_gu_w: torch.Tensor | None = None
+        self._fused_gu_vers: tuple[int, int] = (-1, -1)
 
     def train(self, mode: bool = True):
         if mode:
             self._fused_gu_w = None
+            self._fused_gu_vers = (-1, -1)
         return super().train(mode)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -333,14 +340,17 @@ class SwiGLU(nn.Module):
             and not self.up_proj._forward_hooks
         )
         if use_fused:
+            gu_vers = (self.gate_proj.weight._version, self.up_proj.weight._version)
             if (
                 self._fused_gu_w is None
+                or self._fused_gu_vers != gu_vers
                 or self._fused_gu_w.device != x.device
                 or self._fused_gu_w.dtype != x.dtype
             ):
                 self._fused_gu_w = torch.cat(
                     (self.gate_proj.weight, self.up_proj.weight), dim=0
                 ).to(device=x.device, dtype=x.dtype).contiguous()
+                self._fused_gu_vers = gu_vers
             gate, up = F.linear(x, self._fused_gu_w).chunk(2, dim=-1)
             return self.down_proj(F.silu(gate) * up)
         gated = F.silu(self.gate_proj(x)) * self.up_proj(x)
@@ -350,8 +360,9 @@ class SwiGLU(nn.Module):
 class TransformerBlock(nn.Module):
     """Pre-Norm 構造の Transformer ブロック（Attention + Titans NeuralMemory + SwiGLU FFN）."""
 
-    def __init__(self, config: ModelConfig) -> None:
+    def __init__(self, config: ModelConfig, layer_idx: int = 0) -> None:
         super().__init__()
+        self.layer_idx = layer_idx
         self.attn_norm = RMSNorm(config.d_model)
         self.attn = CausalSelfAttention(config)
         self.ffn_norm = RMSNorm(config.d_model)
@@ -375,10 +386,10 @@ class TransformerBlock(nn.Module):
 
         if config.use_mhc:
             self.mhc_attn: ManifoldHyperConnection | None = ManifoldHyperConnection(
-                config.d_model, n_streams=config.mhc_streams
+                config.d_model, n_streams=config.mhc_streams, layer_idx=layer_idx * 2
             )
             self.mhc_ffn: ManifoldHyperConnection | None = ManifoldHyperConnection(
-                config.d_model, n_streams=config.mhc_streams
+                config.d_model, n_streams=config.mhc_streams, layer_idx=layer_idx * 2 + 1
             )
         else:
             self.mhc_attn = None
@@ -432,7 +443,7 @@ class MiniLLM(nn.Module):
             )
         else:
             self.engram = None
-        self.blocks = nn.ModuleList([TransformerBlock(config) for _ in range(config.n_layers)])
+        self.blocks = nn.ModuleList([TransformerBlock(config, layer_idx=i) for i in range(config.n_layers)])
         # Recurrent Depth 用: ループ各回で入力表現 (prelude 出力) を注入して潜在ドリフトを防ぐ軽量ゲート
         if config.recurrent_steps > 1:
             self.recurrent_inject: nn.Linear | None = nn.Linear(config.d_model * 2, config.d_model, bias=False)
@@ -534,6 +545,16 @@ class MiniLLM(nn.Module):
         vec = self.token_embedding(idx).float().mean(dim=0)
         return F.normalize(vec, dim=0)
 
+    def _ensure_rope_length(self, required_len: int, device: torch.device) -> None:
+        """固定容量 KV 退避等で context_length を超える連続ストリームでも RoPE テーブルを安全に自動延長する."""
+        if required_len <= self.rope_cos.size(0):
+            return
+        new_len = max(required_len, self.rope_cos.size(0) * 2)
+        head_dim = self.config.d_model // self.config.n_heads
+        cos, sin = precompute_rope_cache(new_len, head_dim, self.config.rope_theta, device=device)
+        self.register_buffer("rope_cos", cos, persistent=False)
+        self.register_buffer("rope_sin", sin, persistent=False)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -546,15 +567,19 @@ class MiniLLM(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """順伝播。kv_cache で高速増分デコード、memory_state で推論時重み更新、recurrent_steps で潜在空間ループ思考を行う."""
         _, seq_len = input_ids.shape
-        pos_offset = kv_cache.seq_len if kv_cache is not None else 0
-        if pos_offset + seq_len > self.config.context_length:
+        # 重要: O(1) 退避有効時も RoPE 位置が重複崩壊しないよう、保持長 seq_len ではなく累積 seen_tokens を使う
+        pos_offset = kv_cache.seen_tokens if kv_cache is not None else 0
+        has_eviction = kv_cache is not None and kv_cache.config.max_tokens is not None
+        if not has_eviction and pos_offset + seq_len > self.config.context_length:
             raise ValueError(
                 f"合計系列長 ({pos_offset + seq_len}) が context_length ({self.config.context_length}) を超えています。"
             )
+        self._ensure_rope_length(pos_offset + seq_len, input_ids.device)
 
         x = self.emb_dropout(self.token_embedding(input_ids))
         if self.engram is not None:
-            x = x + self.engram(x, input_ids, prev_tokens=prev_tokens)
+            conv_holder = kv_cache.engram_conv_state if kv_cache is not None else None
+            x = x + self.engram(x, input_ids, prev_tokens=prev_tokens, conv_state_holder=conv_holder)
         if self.config.use_mhc:
             # 1 本残差 (B, T, D) を幅 n_streams のマルチストリーム (B, T, n, D) へ展開
             x = x.unsqueeze(-2).expand(-1, -1, self.config.mhc_streams, -1).contiguous()
@@ -586,7 +611,7 @@ class MiniLLM(nn.Module):
 
         loss = None
         if targets is not None:
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
+            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
         return logits, loss
 
     @staticmethod

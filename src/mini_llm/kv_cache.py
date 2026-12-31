@@ -177,6 +177,8 @@ class LayerKVCache:
         self.v_q: torch.Tensor | None = None
         self.v_s: torch.Tensor | None = None
         self._salience: torch.Tensor | None = None  # O(1) KV 退避用の重要度スコア (T_q,)
+        self.positions_fp: torch.Tensor | None = None  # 高精度領域の絶対トークン位置 (T_fp,)
+        self.positions_q: torch.Tensor | None = None  # 量子化領域の絶対トークン位置 (T_q,)
 
         self._length = 0  # 実際に格納されているトークン数
         self._seen_tokens = 0  # 累計ストリーム入力トークン数
@@ -188,6 +190,18 @@ class LayerKVCache:
     @property
     def seen_tokens(self) -> int:
         return self._seen_tokens
+
+    @property
+    def positions(self) -> torch.Tensor | None:
+        """現在キャッシュに保持されている全トークンの絶対位置 (T_kv,) を返す."""
+        parts: list[torch.Tensor] = []
+        if self.positions_fp is not None:
+            parts.append(self.positions_fp)
+        if self.positions_q is not None:
+            parts.append(self.positions_q)
+        if not parts:
+            return None
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
     def _evict_if_needed(self) -> None:
         """Merc / H2O 型 O(1) 固定容量退避: 先頭 Sink + 重要度上位(Heavy-Hitter) + 直近窓のみを残す."""
@@ -210,8 +224,14 @@ class LayerKVCache:
                     top_idx = torch.topk(sal, min(hh_n, old_k.size(2))).indices.sort().values
                     kept_k = torch.cat((old_k[:, :, top_idx, :], rec_k), dim=2)
                     kept_v = torch.cat((old_v[:, :, top_idx, :], rec_v), dim=2)
+                    if self.positions_fp is not None:
+                        rest_pos = self.positions_fp[sink_n:]
+                        old_pos, rec_pos = rest_pos[:-rec_n], rest_pos[-rec_n:]
+                        self.positions_fp = torch.cat((self.positions_fp[:sink_n], old_pos[top_idx], rec_pos), dim=0)
                 else:
                     kept_k, kept_v = rec_k, rec_v
+                    if self.positions_fp is not None:
+                        self.positions_fp = torch.cat((self.positions_fp[:sink_n], self.positions_fp[sink_n:][-rec_n:]), dim=0)
                 self.k_fp = torch.cat((self.k_fp[:, :, :sink_n, :], kept_k), dim=2)
                 self.v_fp = torch.cat((self.v_fp[:, :, :sink_n, :], kept_v), dim=2)
             self._length = int(self.k_fp.size(2))
@@ -246,6 +266,8 @@ class LayerKVCache:
         self.v_s = self.v_s[:, :, keep_idx, :]
         if self._salience is not None:
             self._salience = self._salience[keep_idx]
+        if self.positions_q is not None:
+            self.positions_q = self.positions_q[keep_idx]
         self._length = sink_n + int(self.k_q.size(2))
 
     @property
@@ -267,6 +289,7 @@ class LayerKVCache:
         orig_dtype = k_new.dtype
         storage_dtype = torch.float16 if orig_dtype == torch.float32 and self.config.kv_type == "f16" else orig_dtype
         t_new = k_new.size(2)
+        new_pos = torch.arange(self._seen_tokens, self._seen_tokens + t_new, device=k_new.device, dtype=torch.long)
 
         if self.config.kv_type == "f16":
             k_store = k_new.to(storage_dtype)
@@ -274,10 +297,12 @@ class LayerKVCache:
             if self.k_fp is None:
                 self.k_fp = k_store
                 self.v_fp = v_store
+                self.positions_fp = new_pos
             else:
                 assert self.v_fp is not None
                 self.k_fp = torch.cat((self.k_fp, k_store), dim=2)
                 self.v_fp = torch.cat((self.v_fp, v_store), dim=2)
+                self.positions_fp = torch.cat((self.positions_fp, new_pos), dim=0) if self.positions_fp is not None else new_pos
             self._length += t_new
             self._seen_tokens += t_new
             self._evict_if_needed()
@@ -289,18 +314,23 @@ class LayerKVCache:
             take = min(sink_remaining, t_new)
             k_sink = k_new[:, :, :take, :].to(torch.float16)
             v_sink = v_new[:, :, :take, :].to(torch.float16)
+            pos_sink = new_pos[:take]
             if self.k_fp is None:
                 self.k_fp = k_sink
                 self.v_fp = v_sink
+                self.positions_fp = pos_sink
             else:
                 assert self.v_fp is not None
                 self.k_fp = torch.cat((self.k_fp, k_sink), dim=2)
                 self.v_fp = torch.cat((self.v_fp, v_sink), dim=2)
+                self.positions_fp = torch.cat((self.positions_fp, pos_sink), dim=0) if self.positions_fp is not None else pos_sink
             k_rest = k_new[:, :, take:, :]
             v_rest = v_new[:, :, take:, :]
+            pos_rest = new_pos[take:]
         else:
             k_rest = k_new
             v_rest = v_new
+            pos_rest = new_pos
 
         if k_rest.size(2) > 0:
             sal_new = (k_rest.float().norm(dim=-1) + v_rest.float().norm(dim=-1)).mean(dim=(0, 1))
@@ -312,6 +342,7 @@ class LayerKVCache:
                 self.k_q, self.k_s = kq, ks
                 self.v_q, self.v_s = vq, vs
                 self._salience = sal_new
+                self.positions_q = pos_rest
             else:
                 assert self.k_s is not None and self.v_q is not None and self.v_s is not None
                 self.k_q = torch.cat((self.k_q, kq), dim=2)
@@ -319,6 +350,7 @@ class LayerKVCache:
                 self.v_q = torch.cat((self.v_q, vq), dim=2)
                 self.v_s = torch.cat((self.v_s, vs), dim=2)
                 self._salience = torch.cat((self._salience, sal_new), dim=0) if self._salience is not None else sal_new
+                self.positions_q = torch.cat((self.positions_q, pos_rest), dim=0) if self.positions_q is not None else pos_rest
 
         self._length += t_new
         self._seen_tokens += t_new
@@ -359,10 +391,15 @@ class ModelKVCache:
     def __init__(self, n_layers: int, head_dim: int, config: KVCacheConfig | None = None) -> None:
         self.config = config or KVCacheConfig()
         self.layers = [LayerKVCache(self.config, head_dim) for _ in range(n_layers)]
+        self.engram_conv_state: list[torch.Tensor | None] = [None]
 
     @property
     def seq_len(self) -> int:
         return self.layers[0].length if self.layers else 0
+
+    @property
+    def seen_tokens(self) -> int:
+        return self.layers[0].seen_tokens if self.layers else 0
 
     def memory_bytes(self) -> int:
         return sum(layer.memory_bytes() for layer in self.layers)

@@ -113,6 +113,7 @@ class SleepEvolutionEngine:
             }
 
         verified_entries: list[dict[str, Any]] = []
+        verified_row_indices: list[int] = []
         rejected_ids: list[str] = []
 
         for idx in pending_indices:
@@ -125,7 +126,7 @@ class SleepEvolutionEngine:
                 if not sbx.passed:
                     rejected_ids.append(str(r.get("id", idx)))
                     continue
-            # 検証通過した教訓を L3 QA 形式へ変換
+            # 検証通過した教訓を L3 QA 形式へ変換（まだ consolidated=True にしない: 学習成功後のみ確定！）
             q_short = str(r.get("question", ""))[:260]
             ans_body = f"検証済み解決パターン ({r.get('id', 'lesson')}):\n```python\n{code}\n```" if code else str(r.get("answer", ""))
             verified_entries.append(
@@ -133,10 +134,10 @@ class SleepEvolutionEngine:
                     "q": f"[{r.get('id', 'lesson')}] {q_short}",
                     "a": ans_body,
                     "label": f"sleep_{r.get('id', 'lesson')}",
+                    "verified": True,
                 }
             )
-            rows[idx]["consolidated"] = True
-            rows[idx]["consolidated_at"] = time.time()
+            verified_row_indices.append(idx)
 
         if not verified_entries:
             return {
@@ -158,12 +159,20 @@ class SleepEvolutionEngine:
             mode=mode,
             round_label=label or f"sleep_evolve_{int(time.time())}",
         )
-        self._save_lessons(rows)
+        # 学習・アーカイブが確実に成功したときだけ consolidated=True を確定（失敗時は未統合のまま再試行可能）
+        if train_res.get("ok"):
+            now_ts = time.time()
+            for idx in verified_row_indices:
+                rows[idx]["consolidated"] = True
+                rows[idx]["consolidated_at"] = now_ts
+            self._save_lessons(rows)
 
         cycle_rec = {
             "ok": bool(train_res.get("ok")),
             "timestamp": time.time(),
             "mode": mode,
+            "simulation_mode": mode == "fast_session",
+            "weight_updated": mode == "hf_1.7b" and bool(train_res.get("ok")),
             "verified": len(verified_entries),
             "rejected": len(rejected_ids),
             "rejected_ids": rejected_ids,

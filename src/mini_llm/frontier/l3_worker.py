@@ -68,9 +68,9 @@ def retrieve_l3_knowledge_for_prompt(
     *,
     top_k: int = 4,
     min_score: float = 0.85,
-    include_pending: bool = True,
+    include_pending: bool = False,
 ) -> list[dict[str, Any]]:
-    """Unified PHOTON L1 厳密スコアラーで L3 永続記憶を検索し、関連度上位の知識を返す."""
+    """Unified PHOTON L1 厳密スコアラーで L3 永続記憶（既定は学習・検証完了済みのみ）を検索する."""
     items = load_l3_knowledge_items(workspace_root, include_pending=include_pending)
     if not items:
         return []
@@ -125,7 +125,8 @@ def run_continual_queue_training(
 
     sess_dir = workspace_root / "checkpoints" / "Web-L3-Session"
     sess_dir.mkdir(parents=True, exist_ok=True)
-    sess_path = sess_dir / "web_l3_session.pt"
+    # 形状衝突・状態混入を防ぐため、実機モデル焼き込み (hf_1.7b) と軽量シミュレーション (fast_session) でセッションファイルを完全分離
+    sess_path = sess_dir / ("web_l3_hf_session.pt" if mode == "hf_1.7b" else "web_l3_fast_sim_session.pt")
     cart_dir = workspace_root / "checkpoints" / "cartridges"
     cart_dir.mkdir(parents=True, exist_ok=True)
     label = round_label or f"web_round_{int(time.time())}"

@@ -4,7 +4,7 @@
 
 - **Web ポートフォリオ（GitHub Pages 対応）**: [docs/index.html](index.html)
 - **リポジトリトップ**: [README.md](../README.md)
-- **自動テスト**: `uv run pytest -v`（全 102 件 PASS・孤立コアモジュール 0 件）
+- **自動テスト**: `uv run pytest -v`（全 107 件 PASS・孤立コアモジュール 0 件）
 
 ---
 
@@ -82,5 +82,5 @@
 |---|---|
 | 言語・基盤 | Python 3.12, PyTorch 2.11 (CUDA 12.8), NumPy, Pillow |
 | LLM / VLM 研究 | Transformers (`Qwen3-1.7B`, `Qwen3.5-4B`, `Qwen4-35B-A3B`), GQA, RoPE, SwiGLU, Walsh-Hadamard 4-bit KV, Meta-TTT / Titans, RLVR |
-| アプリ・テスト | Python `ThreadingHTTPServer` + SSE, Vanilla HTML/CSS/JS, `pytest` (102/102 PASS), LaTeX (arXiv 形式) |
+| アプリ・テスト | Python `ThreadingHTTPServer` + SSE, Vanilla HTML/CSS/JS, `pytest` (107/107 PASS), LaTeX (arXiv 形式) |
 | 計算環境 | ローカル NVIDIA GeForce RTX 4070 (12GB VRAM) 1 枚 |

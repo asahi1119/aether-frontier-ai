@@ -11,7 +11,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white" alt="Python 3.12+">
   <img src="https://img.shields.io/badge/PyTorch-2.6+%20CUDA-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
-  <img src="https://img.shields.io/badge/Tests-102%20Passed-2EA043" alt="102 Passed">
+  <img src="https://img.shields.io/badge/Tests-107%20Passed-2EA043" alt="107 Passed">
   <img src="https://img.shields.io/badge/Hardware-RTX%204070%2012GB-76B900?logo=nvidia&logoColor=white" alt="RTX 4070">
   <img src="https://img.shields.io/badge/Portfolio-docs%2Findex.html-6366F1" alt="Portfolio">
 </p>
@@ -107,7 +107,7 @@ uv run mini-llm-cartridge --help
 ### 3. 独自研究・新発明の再現実験コマンド
 
 ```powershell
-# 全 102 件の単体・統合テストを実行（引数なし・CPU のみでも約 45 秒で完走）
+# 全 107 件の単体・統合テストを実行（引数なし・CPU のみでも約 50 秒で完走）
 uv run pytest -v
 
 # Aether v5.0 Full Overdrive: 全部盛り自作脳 Aether-Titan-v4 学習 & 12難問ブラインド自己修復
@@ -175,7 +175,7 @@ docs/
   ├── invention_pulse_kv.md
   └── paper_spectral_coordinate_paradox.md
 paper/                          # arXiv 提出形式 LaTeX 論文一式（main.tex, references.bib, figures/）
-tests/                          # 全 102 件の単体・統合テストスイート（16 テストファイル）
+tests/                          # 全 107 件の単体・統合テストスイート（16 テストファイル）
 ```
 
 ---

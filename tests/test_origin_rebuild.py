@@ -145,11 +145,13 @@ def test_aether_native_backend_cartridge_hotswap_and_pulse_kv(tmp_path: Path, mo
     def _fake_pulse_kv(model, tokenizer, prompt, *, config, mode, max_new_tokens):
         called["pulse_kv"] = True
         assert mode == "pulse_kv"
-        assert config.quantize_wht_q4 is True
+        # 疑似 q4_0 は実メモリ削減にならず速度も落とすため既定 OFF（実テンソル 4x 圧縮最速パス）
+        assert config.quantize_wht_q4 is False
         return {
             "answer": "pulse-kv-answer",
             "token_compression": 3.9,
-            "effective_byte_compression": 14.2,
+            "actual_byte_compression": 3.9,
+            "effective_byte_compression": 3.9,
         }
 
     monkeypatch.setattr("mini_llm.frontier.native_backend.generate_with_pulse_kv", _fake_pulse_kv)
@@ -158,7 +160,7 @@ def test_aether_native_backend_cartridge_hotswap_and_pulse_kv(tmp_path: Path, mo
     assert called["pulse_kv"] is True
     assert r2.text == "pulse-kv-answer"
     assert r2.raw["pulse_kv_active"] is True
-    assert r2.raw["effective_byte_compression"] == 14.2
+    assert r2.raw["actual_byte_compression"] == 3.9
 
 
 def test_auto_backend_fallback_and_vision_conversation_history(tmp_path: Path, monkeypatch) -> None:

@@ -76,6 +76,7 @@ class ManifoldHyperConnection(nn.Module):
         d_model: int,
         n_streams: int = 4,
         *,
+        layer_idx: int = 0,
         sinkhorn_iters: int = 12,
         eval_sinkhorn_iters: int = 6,
         init_res_diag: float = 3.0,
@@ -83,10 +84,11 @@ class ManifoldHyperConnection(nn.Module):
         super().__init__()
         self.d_model = d_model
         self.n_streams = max(2, int(n_streams))
+        self.layer_idx = int(layer_idx)
         self.sinkhorn_iters = sinkhorn_iters
         self.eval_sinkhorn_iters = max(2, int(eval_sinkhorn_iters))
         self._fused_w: torch.Tensor | None = None
-        self._fused_ver: int = -1
+        self._fused_vers: tuple[int, int, int] = (-1, -1, -1)
 
         # ストリーム状態から動的係数 (H_pre, H_post, H_res) を生成（軽量・厳密因果）
         self.norm = nn.LayerNorm(d_model, elementwise_affine=False)
@@ -99,8 +101,16 @@ class ManifoldHyperConnection(nn.Module):
         self.alpha_post = nn.Parameter(torch.tensor(0.05))
         self.alpha_res = nn.Parameter(torch.tensor(0.05))
 
-        self.bias_pre = nn.Parameter(torch.zeros(self.n_streams))
-        self.bias_post = nn.Parameter(torch.zeros(self.n_streams))
+        # DeepSeek HC/mHC 論文準拠の対称性破壊初期化:
+        # 全ストリーム一様初期化だと勾配も完全対称になりストリームが一切分化しないため、
+        # 層ごとに異なる担当ストリーム (layer_idx % n_streams) を優先選択する非対称バイアスを付与する。
+        init_pre = torch.zeros(self.n_streams)
+        init_pre[self.layer_idx % self.n_streams] = 4.0
+        self.bias_pre = nn.Parameter(init_pre)
+
+        init_post = torch.linspace(-0.15, 0.15, self.n_streams).roll(shifts=self.layer_idx % self.n_streams)
+        self.bias_post = nn.Parameter(init_post)
+
         # 対角優位初期化 → Sinkhorn 射影後にほぼ恒等行列 I_n からスタート
         eye_logits = torch.eye(self.n_streams) * float(init_res_diag)
         self.bias_res = nn.Parameter(eye_logits)
@@ -112,18 +122,22 @@ class ManifoldHyperConnection(nn.Module):
     def train(self, mode: bool = True):
         if mode:
             self._fused_w = None
+            self._fused_vers = (-1, -1, -1)
         return super().train(mode)
 
     def _get_fused_weight(self, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
         """推論時に pre/post/res の 3 つの Linear (計 n+2 行) を 1 発の GEMM に融合キャッシュする."""
+        vers = (self.pre_proj.weight._version, self.post_proj.weight._version, self.res_proj.weight._version)
         if (
             self._fused_w is None
+            or self._fused_vers != vers
             or self._fused_w.device != device
             or self._fused_w.dtype != dtype
         ):
             self._fused_w = torch.cat(
                 [self.pre_proj.weight, self.post_proj.weight, self.res_proj.weight], dim=0
             ).to(device=device, dtype=dtype).contiguous()
+            self._fused_vers = vers
         return self._fused_w
 
     def compute_coefficients(self, x_streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -214,8 +228,10 @@ class EngramConditionalMemory(nn.Module):
         self.mix_scale = nn.Parameter(torch.tensor(0.15))
         self.dropout = nn.Dropout(dropout)
         self._fused_kv_w: torch.Tensor | None = None
+        self._fused_kv_vers: tuple[int, int] = (-1, -1)
         self._fused_tbl2: torch.Tensor | None = None
         self._fused_tbl3: torch.Tensor | None = None
+        self._fused_tbl_vers: tuple[int, ...] = ()
         self.register_buffer("_pa", torch.tensor(self._PRIMES_A[: self.n_heads], dtype=torch.long), persistent=False)
         self.register_buffer("_pb", torch.tensor(self._PRIMES_B[: self.n_heads], dtype=torch.long), persistent=False)
         self.register_buffer(
@@ -227,8 +243,10 @@ class EngramConditionalMemory(nn.Module):
     def train(self, mode: bool = True):
         if mode:
             self._fused_kv_w = None
+            self._fused_kv_vers = (-1, -1)
             self._fused_tbl2 = None
             self._fused_tbl3 = None
+            self._fused_tbl_vers = ()
         return super().train(mode)
 
     @staticmethod
@@ -270,9 +288,11 @@ class EngramConditionalMemory(nn.Module):
             t0u, t1u, t2u = t0.unsqueeze(-1), t1.unsqueeze(-1), t2.unsqueeze(-1)
             idx2 = (((t1u * pa) ^ (t0u * pb)) % mod) + off
             idx3 = (((t2u * (pa + 17)) ^ (t1u * pb) ^ (t0u * (pa ^ pb))) % mod) + off
-            if self._fused_tbl2 is None or self._fused_tbl2.device != dev:
+            tbl_vers = tuple(t.weight._version for t in self.tables_2g) + tuple(t.weight._version for t in self.tables_3g)
+            if self._fused_tbl2 is None or self._fused_tbl_vers != tbl_vers or self._fused_tbl2.device != dev:
                 self._fused_tbl2 = torch.cat([tbl.weight for tbl in self.tables_2g], dim=0).to(device=dev).contiguous()
                 self._fused_tbl3 = torch.cat([tbl.weight for tbl in self.tables_3g], dim=0).to(device=dev).contiguous()
+                self._fused_tbl_vers = tbl_vers
             assert self._fused_tbl3 is not None
             e_all = 0.5 * (F.embedding(idx2, self._fused_tbl2) + F.embedding(idx3, self._fused_tbl3))
             return e_all.reshape(bsz, seq_len, self.raw_dim)
@@ -293,14 +313,28 @@ class EngramConditionalMemory(nn.Module):
         input_ids: torch.Tensor,
         *,
         prev_tokens: torch.Tensor | None = None,
+        conv_state_holder: list[torch.Tensor | None] | None = None,
     ) -> torch.Tensor:
-        """O(1) N-Gram 記憶をコンテキスト依存ゲート付きで融合した残差更新を返す."""
+        """O(1) N-Gram 記憶をコンテキスト依存ゲート付きで融合した残差更新を返す.
+
+        `conv_state_holder` (長さ 1 のリスト `[tensor_or_none]`) を渡すと、直前 `conv_kernel - 1` ステップ分の
+        ゲーティング済みベクトル `v` を状態保持し、1 トークンずつの増分デコードでも因果 1D Conv が
+        全文一括フォワードと厳密一致する（max|Δlogit| < 1e-4）。
+        """
         e_raw = self._lookup_ngrams(input_ids, prev_tokens=prev_tokens).to(dtype=hidden.dtype)
-        if not self.training:
-            if self._fused_kv_w is None or self._fused_kv_w.device != hidden.device or self._fused_kv_w.dtype != hidden.dtype:
+        use_fused = not self.training and not self.k_proj._forward_hooks and not self.v_proj._forward_hooks
+        if use_fused:
+            kv_vers = (self.k_proj.weight._version, self.v_proj.weight._version)
+            if (
+                self._fused_kv_w is None
+                or self._fused_kv_vers != kv_vers
+                or self._fused_kv_w.device != hidden.device
+                or self._fused_kv_w.dtype != hidden.dtype
+            ):
                 self._fused_kv_w = torch.cat([self.k_proj.weight, self.v_proj.weight], dim=0).to(
                     device=hidden.device, dtype=hidden.dtype
                 ).contiguous()
+                self._fused_kv_vers = kv_vers
             kv = F.linear(e_raw, self._fused_kv_w)
             k_raw, v_raw = kv.split(self.d_model, dim=-1)
         else:
@@ -312,11 +346,27 @@ class EngramConditionalMemory(nn.Module):
         gate = torch.sigmoid((q * k).sum(dim=-1, keepdim=True) / math.sqrt(self.d_model))
         v = v_raw * gate
 
-        if self.conv_kernel > 1 and v.size(1) > 1:
-            # 厳密因果左パディング depthwise conv
-            vt = v.transpose(1, 2)
-            vt = F.pad(vt, (self.conv_kernel - 1, 0))
-            v = v + F.silu(self.dw_conv(vt).transpose(1, 2))
+        if self.conv_kernel > 1:
+            pad_len = self.conv_kernel - 1
+            vt = v.transpose(1, 2)  # (B, D, T)
+            prev_st = conv_state_holder[0] if (conv_state_holder is not None and len(conv_state_holder) > 0) else None
+            if prev_st is not None and prev_st.size(0) == vt.size(0):
+                left_pad = prev_st.to(device=vt.device, dtype=vt.dtype)
+                if left_pad.size(2) < pad_len:
+                    left_pad = F.pad(left_pad, (pad_len - left_pad.size(2), 0))
+                elif left_pad.size(2) > pad_len:
+                    left_pad = left_pad[:, :, -pad_len:]
+                vt_padded = torch.cat((left_pad, vt), dim=2)
+            else:
+                vt_padded = F.pad(vt, (pad_len, 0))
+            if conv_state_holder is not None:
+                # 次の増分ステップ用に直前 conv_kernel - 1 トークン分の v を保存
+                new_st = vt_padded[:, :, -pad_len:].detach().clone()
+                if len(conv_state_holder) == 0:
+                    conv_state_holder.append(new_st)
+                else:
+                    conv_state_holder[0] = new_st
+            v = v + F.silu(self.dw_conv(vt_padded).transpose(1, 2))
 
         return self.dropout(self.out_proj(v)) * self.mix_scale
 

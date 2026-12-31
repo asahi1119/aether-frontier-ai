@@ -165,3 +165,108 @@ def test_fast_inference_fusion_matches_training_path_numerically() -> None:
     assert out_dec.shape == (1, 1, 64)
     assert kv.seq_len == 9
 
+
+def test_engram_incremental_conv_state_exact_parity() -> None:
+    """Engram の因果 1D Conv (kernel=3) 有効時も、KV キャッシュ増分 1 トークン生成が全文一括と max|Δlogit|<1e-4 で一致すること."""
+    from mini_llm.kv_cache import KVCacheConfig
+
+    torch.manual_seed(11)
+    cfg = ModelConfig(
+        vocab_size=64,
+        context_length=32,
+        d_model=32,
+        n_heads=4,
+        n_kv_heads=2,
+        n_layers=2,
+        dropout=0.0,
+        use_mhc=True,
+        mhc_streams=4,
+        use_engram=True,
+        engram_table_size=128,
+        use_neural_memory=False,
+    )
+    model = MiniLLM(cfg).eval()
+    ids = torch.randint(0, 64, (1, 16))
+    with torch.no_grad():
+        full_logits, _ = model(ids)
+        kv = model.create_kv_cache(KVCacheConfig(kv_type="f16", use_hadamard=False, sink_tokens=0))
+        chunks = [model(ids[:, :5], kv_cache=kv)[0]]
+        for t in range(5, 16):
+            prev = ids[:, max(0, t - 2) : t]
+            chunks.append(model(ids[:, t : t + 1], kv_cache=kv, prev_tokens=prev)[0])
+        inc_logits = torch.cat(chunks, dim=1)
+    assert (full_logits - inc_logits).abs().max().item() < 1e-4
+
+
+def test_mhc_layer_asymmetric_init_breaks_stream_symmetry() -> None:
+    """層別非対称初期化により mHC の各ストリームが学習で実際に分化し、bias_pre に勾配が流れること."""
+    torch.manual_seed(3)
+    cfg = ModelConfig(
+        vocab_size=48,
+        context_length=32,
+        d_model=32,
+        n_heads=4,
+        n_kv_heads=2,
+        n_layers=3,
+        dropout=0.0,
+        use_mhc=True,
+        mhc_streams=4,
+        use_engram=False,
+        use_neural_memory=False,
+    )
+    model = MiniLLM(cfg).train()
+    init_bias_pre = model.blocks[0].mhc_attn.bias_pre.detach().clone()
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-3)
+    x = torch.randint(0, 48, (4, 20))
+    y = torch.roll(x, -1, dims=1)
+    for _ in range(25):
+        opt.zero_grad()
+        _, loss = model(x, targets=y)
+        loss.backward()
+        opt.step()
+
+    assert (model.blocks[0].mhc_attn.bias_pre.detach() - init_bias_pre).abs().max().item() > 1e-4
+    model.eval()
+    with torch.no_grad():
+        h = model.token_embedding(x[:1]).unsqueeze(-2).expand(-1, -1, cfg.mhc_streams, -1).contiguous()
+        for blk in model.blocks:
+            h = blk(h, model.rope_cos, model.rope_sin)
+        stream_diff = (h - h.mean(dim=-2, keepdim=True)).abs().max().item()
+    assert stream_diff > 1e-3
+
+
+def test_kv_eviction_preserves_cumulative_rope_positions_past_context_length() -> None:
+    """O(1) 固定容量 KV 退避時に累積 seen_tokens 基準で RoPE が自動延長され、保持トークンの絶対位置が一意に保たれること."""
+    from mini_llm.kv_cache import KVCacheConfig
+
+    torch.manual_seed(5)
+    cfg = ModelConfig(
+        vocab_size=64,
+        context_length=48,
+        d_model=32,
+        n_heads=4,
+        n_kv_heads=2,
+        n_layers=2,
+        dropout=0.0,
+        use_mhc=False,
+        use_engram=True,
+        engram_table_size=128,
+        use_neural_memory=False,
+    )
+    model = MiniLLM(cfg).eval()
+    kv = model.create_kv_cache(KVCacheConfig(kv_type="q4_0", use_hadamard=True, sink_tokens=4, max_tokens=20))
+    seq = torch.randint(0, 64, (1, 80))
+    with torch.no_grad():
+        for t in range(80):
+            prev = seq[:, max(0, t - 2) : t] if t > 0 else None
+            logits, _ = model(seq[:, t : t + 1], kv_cache=kv, prev_tokens=prev)
+            assert torch.isfinite(logits).all()
+    pos = kv.layers[0].positions
+    assert pos is not None
+    assert kv.seen_tokens == 80
+    assert kv.seq_len == 20
+    assert pos.unique().numel() == 20
+    assert int(pos.max().item()) == 79
+    assert model.rope_cos.size(0) >= 80
+
+

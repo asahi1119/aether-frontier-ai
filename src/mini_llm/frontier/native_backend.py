@@ -37,7 +37,7 @@ class AetherNativeBackend(LLMBackend):
         cartridge_dir: str | Path = "checkpoints/cartridges",
         pulse_kv_min_tokens: int = 512,
         pulse_kv_keep_ratio: float = 0.25,
-        pulse_kv_wht_q4: bool = True,
+        pulse_kv_wht_q4: bool = False,
         enable_eat_mti: bool = True,
         device: str = "cuda",
         model: Any | None = None,
@@ -93,6 +93,7 @@ class AetherNativeBackend(LLMBackend):
         self.registry.refresh()
         selected_cart, cart_score, _ = self.registry.route_query(last_user)
         injected_id: str | None = None
+        cartridge_error: str | None = None
 
         prompt = render_chatml(messages, enable_thinking=enable_thinking)
         try:
@@ -100,10 +101,11 @@ class AetherNativeBackend(LLMBackend):
                 try:
                     self._injector.inject(model, Path(selected_cart.path))
                     injected_id = selected_cart.cartridge_id
-                except Exception:
-                    # シェイプ非互換カートリッジ（別モデル用等）の場合は安全にスキップして推論継続
+                except Exception as exc:
+                    # シェイプ非互換カートリッジ（別モデル用等）の場合は安全にスキップしつつ理由をメタ記録
                     self._injector.eject(model)
                     injected_id = None
+                    cartridge_error = f"{type(exc).__name__}: {exc}"
 
             enc = tokenizer(prompt, return_tensors="pt", add_special_tokens=False)
             n_prompt_tokens = int(enc["input_ids"].shape[1])
@@ -122,9 +124,11 @@ class AetherNativeBackend(LLMBackend):
                 meta = {
                     "pulse_kv_active": True,
                     "token_compression": st["token_compression"],
+                    "actual_byte_compression": st.get("actual_byte_compression", st["token_compression"]),
                     "effective_byte_compression": st["effective_byte_compression"],
                     "cartridge_injected": injected_id,
                     "cartridge_score": cart_score,
+                    "cartridge_error": cartridge_error,
                     "eat_mti_active": False,
                 }
             elif enable_thinking and self.enable_eat_mti and hasattr(tokenizer, "encode"):
